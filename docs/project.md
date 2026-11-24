@@ -195,6 +195,9 @@ fav-duration/
 | `buildCookie(...)` | 合并采集值 + 本地生成值，剥离身份字段 |
 | `buildApiHeaders(...)` / `buildNavHeaders(...)` | 完整头集合，Referer 随 mid/fid/bvid 变化 |
 | `biliQuery(params)` | 构造含 `web_location` 与两个 `x-bili-*-json` 的查询串 |
+| `parseMidInput(value)` | 纯数字 mid 或 `space.bilibili.com/<mid>` 个人空间链接 → mid；其余 → null |
+| `parseMediaIdInput(value)` | 纯数字 / 带 `?fid=` 的收藏夹链接 / `/ml<id>` medialist 链接 → `{mediaId, mid}`；其余 → null。favlist 链接的 `fid` 按用户输入口径**直接作为 mediaId**，不做 folders 映射 |
+| `resolveSubmission(raw, mode)` | 第一屏提交决策：产出可持久化的纯数字 `normalized`；favId 模式下透传链接中的 mid；各模式只认自己的链接类型 |
 | `resolveDuration(media, {allParts, p1Duration})` | 纯决策：`{seconds, source:'list'|'pagelist'|'skipped', reason}` |
 | `buildSummary(pages, enriched, opts)` | 纯聚合：`{videoCount, countedCount, skipped[], totalSeconds, durationText, items[], partial, warnings[]}` |
 | `mapWithConcurrency(items, limit, fn, sleep)` | 并发池，断言 in-flight ≤ limit |
@@ -265,7 +268,11 @@ config ─(START)─► loading ─► result | error
 result/error ─(RESET / CHANGE_FOLDER)─► idle
 ```
 
-- **Step 1**：分段控件「按 mid」/「按收藏夹 id」+ 输入框；`mid` 从 localStorage 自动填充。`mid` 模式先调 `/api/folders?mid=` 列出公开收藏夹（卡片：标题 + `media_count`）；`favId` 模式直接进 Step 2。
+- **Step 1**：分段控件「按 mid」/「按收藏夹 id」+ 输入框；`mid` 从 localStorage 自动填充。两种输入都支持粘贴**纯数字 id** 或 **B 站链接**（`src/input.ts` 的 `resolveSubmission` 统一解析并归一化）：
+  - mid：`space.bilibili.com/<mid>` 个人空间链接，取路径首段为 mid。
+  - favId：`.../favlist?fid=<id>` 取 `fid` 为 mediaId 并透传路径里的 mid；`.../medialist/detail/ml<id>` 取 `ml` 后数字为 mediaId。各模式只认自己的链接类型，粘错类型给针对性提示。
+  - 提交后输入框归一化为纯数字，localStorage 只存数字；服务端 API 契约不变。
+  `mid` 模式先调 `/api/folders?mid=` 列出公开收藏夹（卡片：标题 + `media_count`）；`favId` 模式直接进 Step 2。
 - **Step 2**：开关「统计多 P 时长」（**默认关闭**）+「开始统计」。
 - **Loading**：进度文案 + 禁用按钮。
 - **Result**：收藏夹标题 → 两张大卡片「视频数量」「总时长 `H:M:S`」→ 明细列表（标题 / bvid / 分 P 数 / 采用时长 / 标签 `1P`·`全P`·`跳过`）→ 跳过数与告警 → 「重新统计」「更换收藏夹」。
