@@ -1,35 +1,32 @@
-version: "1.0"
-name: EdgeOne-Preview
+# Gitee Go 2.0 流水线配置。
+# 这是平台专属语法，请勿混入其它 CI 系统的编排字段；字段说明见官方文档：
+# https://help.gitee.com/gitee-go/pipeline/scheduling
+version: '1.0'
+name: edgeone-preview
 displayName: EdgeOne 预览部署
-name: Build and Deploy
-on:
+
+triggers:
   push:
     branches:
-      - main
+      precise:
+        - main
 
-jobs:
-  build-and-deploy:
-    runs-on: ubuntu-latest
-    
+stages:
+  - name: ci-and-deploy
+    displayName: 构建、测试并部署预览环境
+    strategy: fast
+    trigger: auto
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24' # 选择适合的 Node.js 版本
-          cache: 'npm'
-      
-      - name: Install dependencies
-        run: npm ci
-      - name: Unit Tests
-        run: npm test
-      
-      - name: Build project
-        run: npm run build
-      
-      - name: Deploy to EdgeOne Makers
-        run: npx edgeone makers deploy ./dist -n fav-duration -t ${{ secrets.EDGEONE_API_TOKEN }} -e preview
-        env:
-          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+      - step: build@nodejs
+        name: build_and_deploy
+        displayName: 构建测试并部署
+        nodeVersion: 24.18.0
+        commands:
+          - npm ci
+          - npm test
+          - npm run build
+          # EDGEONE_API_TOKEN 需在 Gitee Go 控制台配置为私密变量。
+          # 本仓库为公开仓库：流水线变量与构建日志对所有人可见，
+          # 切勿把真实 token 写进本文件，也不要在命令中回显它。
+          - 'test -n "${EDGEONE_API_TOKEN}"'
+          - npx edgeone makers deploy -n fav-duration -e preview -t "${EDGEONE_API_TOKEN}"
