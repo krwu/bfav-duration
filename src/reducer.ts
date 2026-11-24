@@ -131,6 +131,7 @@ export function reducer(state: State, action: Action): State {
         step: 'config',
         mediaId: action.mediaId,
         mid: action.mid ?? null,
+        midInput: action.mid == null ? state.midInput : String(action.mid),
         favIdInput: String(action.mediaId),
         folderTitle: '',
       };

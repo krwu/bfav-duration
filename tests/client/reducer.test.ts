@@ -96,6 +96,7 @@ describe('reducer — input handling', () => {
     const state = reducer(
       {
         ...createInitialState(),
+        midInput: '100000001',
         favIdInput: 'https://www.bilibili.com/medialist/detail/ml900000001',
       },
       { type: 'SUBMIT_FAVID', mediaId: 900000001, mid: 28802351 },
@@ -103,16 +104,21 @@ describe('reducer — input handling', () => {
     expect(state.step).toBe('config');
     expect(state.mediaId).toBe(900000001);
     expect(state.mid).toBe(28802351);
+    expect(state.midInput).toBe('28802351');
     expect(state.favIdInput).toBe('900000001');
     expect(state.folderTitle).toBe('');
   });
 
   it('SUBMIT_FAVID defaults the mid to null and normalizes a bare numeric id', () => {
     const state = reducer(
-      { ...createInitialState(), favIdInput: '  900000001  ' },
+      {
+        ...createInitialState({ mid: '100000001' }),
+        favIdInput: '  900000001  ',
+      },
       { type: 'SUBMIT_FAVID', mediaId: 900000001 },
     );
     expect(state.mid).toBeNull();
+    expect(state.midInput).toBe('100000001');
     expect(state.favIdInput).toBe('900000001');
   });
 
