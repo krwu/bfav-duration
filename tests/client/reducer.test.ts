@@ -57,13 +57,18 @@ describe('reducer — input handling', () => {
     expect(state.favIdInput).toBe('42');
   });
 
-  it('SUBMIT_MID moves to loadingFolders and clears previous errors', () => {
+  it('SUBMIT_MID normalizes the input and clears previous errors', () => {
     const state = reducer(
-      { ...createInitialState(), error: 'old' },
+      {
+        ...createInitialState(),
+        midInput: 'https://space.bilibili.com/100000001',
+        error: 'old',
+      },
       { type: 'SUBMIT_MID', mid: 100000001 },
     );
     expect(state.step).toBe('loadingFolders');
     expect(state.mid).toBe(100000001);
+    expect(state.midInput).toBe('100000001');
     expect(state.error).toBeNull();
   });
 
@@ -87,12 +92,28 @@ describe('reducer — input handling', () => {
     expect(state.folderTitle).toBe('示例UP主');
   });
 
-  it('SUBMIT_FAVID skips the folder list and goes straight to config', () => {
-    const state = reducer(createInitialState(), { type: 'SUBMIT_FAVID', mediaId: 900000001 });
+  it('SUBMIT_FAVID skips the folder list and keeps the forwarded mid', () => {
+    const state = reducer(
+      {
+        ...createInitialState(),
+        favIdInput: 'https://www.bilibili.com/medialist/detail/ml900000001',
+      },
+      { type: 'SUBMIT_FAVID', mediaId: 900000001, mid: 28802351 },
+    );
     expect(state.step).toBe('config');
     expect(state.mediaId).toBe(900000001);
-    expect(state.mid).toBeNull();
+    expect(state.mid).toBe(28802351);
+    expect(state.favIdInput).toBe('900000001');
     expect(state.folderTitle).toBe('');
+  });
+
+  it('SUBMIT_FAVID defaults the mid to null and normalizes a bare numeric id', () => {
+    const state = reducer(
+      { ...createInitialState(), favIdInput: '  900000001  ' },
+      { type: 'SUBMIT_FAVID', mediaId: 900000001 },
+    );
+    expect(state.mid).toBeNull();
+    expect(state.favIdInput).toBe('900000001');
   });
 
   it('TOGGLE_ALL_PARTS flips the flag', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useState, type FormEvent } from 'react';
 import { createInitialState, reducer, type Folder } from './reducer';
 import { loadValues, saveValues } from './storage';
-import { parsePositiveId } from '../shared/validate.js';
+import { resolveSubmission } from './input';
 import { getFolders, getSummary } from './api';
 import { sourceLabel } from './format';
 
@@ -29,17 +29,16 @@ export default function App() {
 
   async function submitMid(event: FormEvent) {
     event.preventDefault();
-    const raw = state.midInput.trim();
-    const mid = parsePositiveId(raw);
-    if (mid === null) {
-      setFieldError('请输入有效的 mid（纯数字用户 id）');
+    const submission = resolveSubmission(state.midInput, 'mid');
+    if (!submission.ok) {
+      setFieldError(submission.message);
       return;
     }
     setFieldError(null);
-    saveValues({ mid: raw });
-    dispatch({ type: 'SUBMIT_MID', mid });
+    saveValues({ mid: submission.normalized });
+    dispatch({ type: 'SUBMIT_MID', mid: submission.mid });
     try {
-      const { folders } = await getFolders(mid);
+      const { folders } = await getFolders(submission.mid);
       if (folders.length === 0) {
         dispatch({ type: 'FOLDERS_FAIL', message: '该用户没有公开收藏夹' });
         return;
@@ -52,15 +51,17 @@ export default function App() {
 
   async function submitFavId(event: FormEvent) {
     event.preventDefault();
-    const raw = state.favIdInput.trim();
-    const mediaId = parsePositiveId(raw);
-    if (mediaId === null) {
-      setFieldError('请输入有效的收藏夹 id（纯数字）');
+    const submission = resolveSubmission(state.favIdInput, 'favId');
+    if (!submission.ok) {
+      setFieldError(submission.message);
       return;
     }
     setFieldError(null);
-    saveValues({ mediaId: raw });
-    dispatch({ type: 'SUBMIT_FAVID', mediaId });
+    saveValues({
+      mediaId: submission.normalized,
+      mid: submission.mid === null ? undefined : String(submission.mid),
+    });
+    dispatch({ type: 'SUBMIT_FAVID', mediaId: submission.mediaId, mid: submission.mid });
   }
 
   function selectFolder(folder: Folder) {
@@ -123,9 +124,12 @@ export default function App() {
               <input
                 id="main-input"
                 type="text"
-                inputMode="numeric"
                 autoComplete="off"
-                placeholder={isMid ? '例如 100000001' : '例如 900000001'}
+                placeholder={
+                  isMid
+                    ? '数字 mid 或 space.bilibili.com/1933424790'
+                    : '数字收藏夹 id 或收藏夹链接'
+                }
                 value={inputValue}
                 onChange={(event) =>
                   dispatch(
@@ -138,8 +142,8 @@ export default function App() {
               {fieldError && <p className="field-error">{fieldError}</p>}
               <p className="hint">
                 {isMid
-                  ? '匿名只能读取公开收藏夹。mid 会被记住，下次自动填充。'
-                  : '直接填写收藏夹 id，跳过选择收藏夹的步骤。'}
+                  ? '支持粘贴用户个人空间链接；匿名只能读取公开收藏夹。输入会被记住，下次自动填充。'
+                  : '支持粘贴 space 收藏夹链接或 medialist 链接；填数字 id 也可以。'}
               </p>
               <button className="primary" type="submit">
                 {isMid ? '查询收藏夹' : '下一步'}

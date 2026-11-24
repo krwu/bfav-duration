@@ -40,6 +40,14 @@ describe('loadValues', () => {
     expect(loadValues(memoryStore())).toEqual({});
   });
 
+  it('drops a pasted URL — callers must persist the normalized numeric id', () => {
+    const store = memoryStore({
+      [KEYS.mid]: 'https://space.bilibili.com/1933424790',
+      [KEYS.mediaId]: 'https://www.bilibili.com/medialist/detail/ml3949753793',
+    });
+    expect(loadValues(store)).toEqual({});
+  });
+
   it('never throws when localStorage access is denied (private mode)', () => {
     const blocked: KeyValueStore = {
       getItem: () => {

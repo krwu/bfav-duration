@@ -72,7 +72,7 @@ export type Action =
   | { type: 'FOLDERS_OK'; folders: Folder[] }
   | { type: 'FOLDERS_FAIL'; message: string }
   | { type: 'SELECT_FOLDER'; folder: Folder }
-  | { type: 'SUBMIT_FAVID'; mediaId: number }
+  | { type: 'SUBMIT_FAVID'; mediaId: number; mid?: number | null }
   | { type: 'TOGGLE_ALL_PARTS' }
   | { type: 'START' }
   | { type: 'SUMMARY_OK'; summary: Summary }
@@ -107,7 +107,13 @@ export function reducer(state: State, action: Action): State {
     case 'SET_FAVID_INPUT':
       return { ...state, favIdInput: action.value };
     case 'SUBMIT_MID':
-      return { ...state, step: 'loadingFolders', mid: action.mid, error: null };
+      return {
+        ...state,
+        step: 'loadingFolders',
+        mid: action.mid,
+        midInput: String(action.mid),
+        error: null,
+      };
     case 'FOLDERS_OK':
       return { ...state, step: 'selectFolder', folders: action.folders };
     case 'FOLDERS_FAIL':
@@ -124,7 +130,8 @@ export function reducer(state: State, action: Action): State {
         ...state,
         step: 'config',
         mediaId: action.mediaId,
-        mid: null,
+        mid: action.mid ?? null,
+        favIdInput: String(action.mediaId),
         folderTitle: '',
       };
     case 'TOGGLE_ALL_PARTS':
