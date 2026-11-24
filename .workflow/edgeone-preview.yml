@@ -2,7 +2,7 @@ version: "1.0"
 name: edgeone-preview
 displayName: EdgeOne 预览部署
 stages:
-- name: build-and-deploy
+- name: 构建测试并触发预览部署
   displayName: 构建测试并触发预览部署
   strategy: fast
   trigger: auto
@@ -12,7 +12,6 @@ stages:
     displayName: 安装依赖并测试
     nodeVersion: 24.22.1
     commands:
-    # Gitee Go 默认缓存目录 /.npm 会失效，需显式设置为识别的路径。
     - npm config set cache ~/.npm
     - npm ci
     - npm test
@@ -21,8 +20,7 @@ stages:
     displayName: 触发 EdgeOne 预览部署
     nodeVersion: 24.22.1
     commands:
-    # EDGEONE_WEBHOOK_URL 是含完整 URL 的密文通用变量，此处仅引用，不回显。
-    - 'curl -fsS -X POST "${EDGEONE_WEBHOOK_URL}"'
+    - "curl -fsS -X POST \"${EDGEONE_WEBHOOK_URL}\""
 triggers:
   trigger: auto
   push:
