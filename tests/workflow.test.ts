@@ -58,6 +58,22 @@ describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
     expect(commands.join('\n')).not.toContain('./dist');
   });
 
+  it('pins a Node version that actually exists in the Gitee Go catalog', () => {
+    const step = pipeline.stages[0].steps[0];
+    expect(Object.prototype.hasOwnProperty.call(step, 'nodeVersion')).toBe(true);
+    // 24.18.0 is an EdgeOne version, absent from Gitee Go's catalog.
+    expect(step.nodeVersion).not.toBe('24.18.0');
+    expect(['24.5.0', '24.13.0', '24.22.1']).toContain(String(step.nodeVersion));
+  });
+
+  it('sets an npm cache path Gitee Go recognises (default /.npm is ignored)', () => {
+    const commands: string[] = pipeline.stages[0].steps[0].commands;
+    expect(commands).toContainEqual(expect.stringContaining('npm config set cache'));
+    const cacheCommand = commands.find((c) => c.includes('npm config set cache')) as string;
+    expect(cacheCommand).toMatch(/~\/\.npm|\/root\/workspace\/\.npm|workspace\//);
+    expect(cacheCommand).not.toContain('/.npm"');
+  });
+
   it('references the token indirectly and never embeds a literal secret', () => {
     expect(raw).toContain('${EDGEONE_API_TOKEN}');
     expect(raw).not.toMatch(/EDGEONE_API_TOKEN\s*=\s*[^\s$'"]{12,}/);

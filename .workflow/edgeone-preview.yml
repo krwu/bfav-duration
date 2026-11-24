@@ -20,8 +20,10 @@ stages:
       - step: build@nodejs
         name: build_and_deploy
         displayName: 构建测试并部署
-        nodeVersion: 24.18.0
+        nodeVersion: 24.22.1
         commands:
+          # Gitee Go 默认缓存目录 /.npm 会失效，需显式设置为识别的路径。
+          - npm config set cache ~/.npm
           - npm ci
           - npm test
           - npm run build
