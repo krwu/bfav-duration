@@ -139,9 +139,9 @@ export default function App() {
             </div>
 
             <form onSubmit={isMid ? submitMid : submitFavId}>
-              <label htmlFor="main-input">{isMid ? '用户 mid' : '收藏夹 id'}</label>
               <input
                 id="main-input"
+                aria-label={isMid ? '用户 UID 或空间链接' : '收藏夹 ID 或链接'}
                 type="text"
                 autoComplete="off"
                 placeholder={
