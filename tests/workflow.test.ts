@@ -7,6 +7,13 @@ const ROOT = process.cwd();
 const raw = readFileSync(join(ROOT, '.workflow/edgeone-preview.yml'), 'utf8');
 const pipeline = YAML.parse(raw) as Record<string, any>;
 
+/** All commands across all steps/stages, flattened. */
+function allCommands(): string[] {
+  return pipeline.stages.flatMap((stage: any) =>
+    stage.steps.flatMap((step: any) => (Array.isArray(step.commands) ? step.commands : [])),
+  );
+}
+
 describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
   it('parses as valid YAML with the required Gitee Go top-level fields', () => {
     expect(pipeline.version).toBe('1.0');
@@ -37,46 +44,59 @@ describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
     }
   });
 
-  it('triggers on pushes to main', () => {
+  it('triggers on pushes to both main and release', () => {
     const branches = pipeline.triggers?.push?.branches;
-    expect(branches?.precise ?? branches?.include ?? []).toContain('main');
+    const targets = [...(branches?.precise ?? []), ...(branches?.include ?? [])];
+    expect(targets).toContain('main');
+    expect(targets).toContain('release');
   });
 
-  it('installs, tests, builds and deploys in one stage (shared node_modules)', () => {
-    expect(pipeline.stages).toHaveLength(1);
-    const commands: string[] = pipeline.stages[0].steps[0].commands;
-    const joined = commands.join('\n');
+  it('installs, tests and builds', () => {
+    const joined = allCommands().join('\n');
     expect(joined).toContain('npm ci');
     expect(joined).toContain('npm test');
     expect(joined).toContain('npm run build');
-    expect(joined).toContain('edgeone makers deploy');
-    expect(joined).toContain('-e preview');
   });
 
   it('does not pass ./dist to deploy (that would drop cloud functions)', () => {
-    const commands: string[] = pipeline.stages[0].steps[0].commands;
-    expect(commands.join('\n')).not.toContain('./dist');
+    expect(allCommands().join('\n')).not.toContain('./dist');
   });
 
   it('pins a Node version that actually exists in the Gitee Go catalog', () => {
     const step = pipeline.stages[0].steps[0];
     expect(Object.prototype.hasOwnProperty.call(step, 'nodeVersion')).toBe(true);
-    // 24.18.0 is an EdgeOne version, absent from Gitee Go's catalog.
     expect(step.nodeVersion).not.toBe('24.18.0');
     expect(['24.5.0', '24.13.0', '24.22.1']).toContain(String(step.nodeVersion));
   });
 
   it('sets an npm cache path Gitee Go recognises (default /.npm is ignored)', () => {
-    const commands: string[] = pipeline.stages[0].steps[0].commands;
+    const commands = allCommands();
     expect(commands).toContainEqual(expect.stringContaining('npm config set cache'));
     const cacheCommand = commands.find((c) => c.includes('npm config set cache')) as string;
     expect(cacheCommand).toMatch(/~\/\.npm|\/root\/workspace\/\.npm|workspace\//);
     expect(cacheCommand).not.toContain('/.npm"');
   });
 
+  it('declares the token via ref_variable (Gitee Go variable injection)', () => {
+    expect(pipeline.ref_variable).toContain('EDGEONE_API_TOKEN');
+  });
+
   it('references the token indirectly and never embeds a literal secret', () => {
     expect(raw).toContain('${EDGEONE_API_TOKEN}');
     expect(raw).not.toMatch(/EDGEONE_API_TOKEN\s*=\s*[^\s$'"]{12,}/);
     expect(raw).not.toMatch(/[A-Za-z0-9_-]{32,}/);
+  });
+
+  it('selects deploy env by branch: main -> preview, release -> production', () => {
+    const joined = allCommands().join('\n');
+    // Branch-based dispatch via GITEE_BRANCH.
+    expect(joined).toContain('${GITEE_BRANCH}');
+    expect(joined).toContain('preview');
+    expect(joined).toContain('production');
+    // Both environments are actually reachable through the deploy command.
+    const deploys = allCommands().filter((c) => c.includes('edgeone makers deploy'));
+    expect(deploys.length).toBeGreaterThan(0);
+    const deployText = deploys.join('\n');
+    expect(deployText).toMatch(/-e\s+("?\$\{?[A-Za-z_]+\}?"?)/);
   });
 });

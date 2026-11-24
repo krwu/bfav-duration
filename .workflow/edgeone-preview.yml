@@ -2,8 +2,8 @@ version: "1.0"
 name: edgeone-preview
 displayName: EdgeOne 预览部署
 stages:
-- name: 构建、测试并部署预览环境
-  displayName: 构建、测试并部署预览环境
+- name: build-and-deploy
+  displayName: 构建、测试并按分支部署
   strategy: fast
   trigger: auto
   steps:
@@ -12,12 +12,17 @@ stages:
     displayName: 构建测试并部署
     nodeVersion: 24.22.1
     commands:
+    # Gitee Go 默认缓存目录 /.npm 会失效，需显式设置为识别的路径。
     - npm config set cache ~/.npm
     - npm ci
     - npm test
     - npm run build
-    - "test -n \"${EDGEONE_API_TOKEN}\""
-    - "npx edgeone makers deploy -n fav-duration -e preview -t \"${EDGEONE_API_TOKEN}\""
+    # EDGEONE_API_TOKEN 通过 ref_variable 注入，此处仅判断是否已注入，不回显。
+    - 'test -n "${EDGEONE_API_TOKEN}"'
+    # 按触发分支选择部署环境：main -> preview，release -> production。
+    - 'if [ "${GITEE_BRANCH}" = "main" ]; then DEPLOY_ENV=preview; else DEPLOY_ENV=production; fi'
+    - 'echo "branch=${GITEE_BRANCH} env=${DEPLOY_ENV}"'
+    - 'npx edgeone makers deploy -n fav-duration -e "${DEPLOY_ENV}" -t "${EDGEONE_API_TOKEN}"'
 triggers:
   trigger: auto
   push:
@@ -25,6 +30,7 @@ triggers:
       prefix: []
       precise:
       - main
+      - release
       include: []
 notify: []
 strategy:
