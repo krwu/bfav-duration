@@ -1,0 +1,317 @@
+import { useEffect, useReducer, useState, type FormEvent } from 'react';
+import { createInitialState, reducer, type Folder } from './reducer';
+import { loadValues, saveValues } from './storage';
+import { parsePositiveId } from '../shared/validate.js';
+import { getFolders, getSummary } from './api';
+import { sourceLabel } from './format';
+
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : '请求失败，请稍后重试';
+
+export default function App() {
+  const [state, dispatch] = useReducer(reducer, undefined, () => createInitialState(loadValues()));
+  const [fieldError, setFieldError] = useState<string | null>(null);
+
+  // Persist mid / folder id / the multi-part toggle so returning users are
+  // prefilled. Best-effort: storage.ts swallows private-mode errors.
+  useEffect(() => {
+    saveValues({
+      mid: state.midInput.trim() || undefined,
+      mediaId: state.favIdInput.trim() || undefined,
+      allParts: state.allParts,
+    });
+  }, [state.midInput, state.favIdInput, state.allParts]);
+
+  function changeMode(mode: 'mid' | 'favId') {
+    setFieldError(null);
+    dispatch({ type: 'SET_MODE', mode });
+  }
+
+  async function submitMid(event: FormEvent) {
+    event.preventDefault();
+    const raw = state.midInput.trim();
+    const mid = parsePositiveId(raw);
+    if (mid === null) {
+      setFieldError('请输入有效的 mid（纯数字用户 id）');
+      return;
+    }
+    setFieldError(null);
+    saveValues({ mid: raw });
+    dispatch({ type: 'SUBMIT_MID', mid });
+    try {
+      const { folders } = await getFolders(mid);
+      if (folders.length === 0) {
+        dispatch({ type: 'FOLDERS_FAIL', message: '该用户没有公开收藏夹' });
+        return;
+      }
+      dispatch({ type: 'FOLDERS_OK', folders });
+    } catch (error) {
+      dispatch({ type: 'FOLDERS_FAIL', message: messageOf(error) });
+    }
+  }
+
+  async function submitFavId(event: FormEvent) {
+    event.preventDefault();
+    const raw = state.favIdInput.trim();
+    const mediaId = parsePositiveId(raw);
+    if (mediaId === null) {
+      setFieldError('请输入有效的收藏夹 id（纯数字）');
+      return;
+    }
+    setFieldError(null);
+    saveValues({ mediaId: raw });
+    dispatch({ type: 'SUBMIT_FAVID', mediaId });
+  }
+
+  function selectFolder(folder: Folder) {
+    saveValues({ mediaId: String(folder.mediaId) });
+    dispatch({ type: 'SELECT_FOLDER', folder });
+  }
+
+  async function start() {
+    if (state.mediaId === null) return;
+    dispatch({ type: 'START' });
+    try {
+      const summary = await getSummary({
+        mediaId: state.mediaId,
+        allParts: state.allParts,
+        mid: state.mid,
+      });
+      dispatch({ type: 'SUMMARY_OK', summary });
+    } catch (error) {
+      dispatch({ type: 'SUMMARY_FAIL', message: messageOf(error) });
+    }
+  }
+
+  const isMid = state.mode === 'mid';
+  const inputValue = isMid ? state.midInput : state.favIdInput;
+
+  return (
+    <div className="app">
+      <header className="app-header">
+        <span className="logo">⏱</span>
+        <h1>B 站收藏夹时长</h1>
+        <p>统计指定收藏夹内所有视频的总时长</p>
+      </header>
+
+      <main>
+        {state.step === 'input' && (
+          <section className="card">
+            <div className="segmented" role="tablist" aria-label="输入方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isMid}
+                className={isMid ? 'active' : ''}
+                onClick={() => changeMode('mid')}
+              >
+                按 mid
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isMid}
+                className={!isMid ? 'active' : ''}
+                onClick={() => changeMode('favId')}
+              >
+                按收藏夹 id
+              </button>
+            </div>
+
+            <form onSubmit={isMid ? submitMid : submitFavId}>
+              <label htmlFor="main-input">{isMid ? '用户 mid' : '收藏夹 id'}</label>
+              <input
+                id="main-input"
+                type="text"
+                inputMode="numeric"
+                autoComplete="off"
+                placeholder={isMid ? '例如 100000001' : '例如 900000001'}
+                value={inputValue}
+                onChange={(event) =>
+                  dispatch(
+                    isMid
+                      ? { type: 'SET_MID_INPUT', value: event.target.value }
+                      : { type: 'SET_FAVID_INPUT', value: event.target.value },
+                  )
+                }
+              />
+              {fieldError && <p className="field-error">{fieldError}</p>}
+              <p className="hint">
+                {isMid
+                  ? '匿名只能读取公开收藏夹。mid 会被记住，下次自动填充。'
+                  : '直接填写收藏夹 id，跳过选择收藏夹的步骤。'}
+              </p>
+              <button className="primary" type="submit">
+                {isMid ? '查询收藏夹' : '下一步'}
+              </button>
+            </form>
+          </section>
+        )}
+
+        {state.step === 'loadingFolders' && (
+          <section className="card center">
+            <div className="spinner" />
+            <p>正在拉取公开收藏夹…</p>
+          </section>
+        )}
+
+        {state.step === 'selectFolder' && (
+          <section className="card">
+            <h2>选择收藏夹</h2>
+            <p className="hint">共 {state.folders.length} 个公开收藏夹</p>
+            <ul className="folder-list">
+              {state.folders.map((folder) => (
+                <li key={folder.mediaId}>
+                  <button type="button" className="folder" onClick={() => selectFolder(folder)}>
+                    <span className="folder-title">{folder.title || `收藏夹 ${folder.mediaId}`}</span>
+                    <span className="folder-count">{folder.mediaCount} 个视频</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+              重新输入
+            </button>
+          </section>
+        )}
+
+        {state.step === 'config' && (
+          <section className="card">
+            <h2>统计设置</h2>
+            <p className="hint">
+              {state.folderTitle ? `收藏夹：${state.folderTitle}` : `收藏夹 id：${state.mediaId}`}
+            </p>
+            <label className="toggle" htmlFor="all-parts">
+              <input
+                id="all-parts"
+                type="checkbox"
+                checked={state.allParts}
+                onChange={() => dispatch({ type: 'TOGGLE_ALL_PARTS' })}
+              />
+              <span>
+                <strong>统计多 P 时长</strong>
+                <small>关闭时，多 P 视频只计入第 1P 的时长</small>
+              </span>
+            </label>
+            <button className="primary" type="button" onClick={start}>
+              开始统计
+            </button>
+            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+              更换收藏夹
+            </button>
+          </section>
+        )}
+
+        {state.step === 'loading' && (
+          <section className="card center">
+            <div className="spinner" />
+            <p>正在统计时长，多 P 视频需要逐条查询，请稍候…</p>
+          </section>
+        )}
+
+        {state.step === 'error' && (
+          <section className="card center">
+            <span className="error-icon">!</span>
+            <h2>统计失败</h2>
+            <p className="error-text">{state.error}</p>
+            <button
+              className="primary"
+              type="button"
+              onClick={() =>
+                dispatch({ type: state.mediaId === null ? 'BACK_TO_INPUT' : 'BACK_TO_CONFIG' })
+              }
+            >
+              返回修改
+            </button>
+            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+              重新输入
+            </button>
+          </section>
+        )}
+
+        {state.step === 'result' && state.summary && (
+          <ResultView
+            summary={state.summary}
+            mediaId={state.mediaId}
+            onRetry={start}
+            onChange={() => dispatch({ type: 'BACK_TO_INPUT' })}
+          />
+        )}
+      </main>
+
+      <footer className="app-footer">数据来自 B 站公开接口 · 匿名只读</footer>
+    </div>
+  );
+}
+
+function ResultView({
+  summary,
+  mediaId,
+  onRetry,
+  onChange,
+}: {
+  summary: NonNullable<ReturnType<typeof createInitialState>['summary']>;
+  mediaId: number | null;
+  onRetry: () => void;
+  onChange: () => void;
+}) {
+  return (
+    <>
+      <section className="card">
+        <h2 className="result-title">{summary.folderTitle || `收藏夹 ${mediaId ?? summary.mediaId}`}</h2>
+        <div className="stat-grid">
+          <div className="stat">
+            <span className="stat-label">视频数量</span>
+            <strong className="stat-value">{summary.videoCount}</strong>
+            <span className="stat-unit">个</span>
+          </div>
+          <div className="stat">
+            <span className="stat-label">总时长</span>
+            <strong className="stat-value">{summary.durationText}</strong>
+            <span className="stat-unit">时:分:秒</span>
+          </div>
+        </div>
+        <p className="hint">
+          已计入 {summary.countedCount} 条
+          {summary.skippedCount > 0 ? ` · 跳过 ${summary.skippedCount} 条` : ''}
+          {summary.partial ? ' · 结果不完整' : ''}
+        </p>
+        {summary.warnings.map((warning) => (
+          <p className="warning" key={warning}>
+            ⚠ {warning}
+          </p>
+        ))}
+      </section>
+
+      <section className="card">
+        <details open={summary.items.length <= 30}>
+          <summary className="details-title">视频明细（{summary.items.length}）</summary>
+          <ul className="item-list">
+            {summary.items.map((item, index) => (
+              <li key={`${item.bvid || item.id || index}-${index}`} className={item.skipped ? 'skipped' : ''}>
+                <div className="item-head">
+                  <span className="item-title">{item.title || item.bvid || `视频 ${index + 1}`}</span>
+                  <span className="item-duration">{item.skipped ? '—' : item.durationText}</span>
+                </div>
+                <div className="item-meta">
+                  <span>{item.bvid}</span>
+                  <span>{item.partCount} P</span>
+                  <span className={`tag tag-${item.source}`}>{sourceLabel(item.source)}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </details>
+      </section>
+
+      <section className="card actions">
+        <button className="primary" type="button" onClick={onRetry}>
+          重新统计
+        </button>
+        <button className="ghost" type="button" onClick={onChange}>
+          更换收藏夹
+        </button>
+      </section>
+    </>
+  );
+}

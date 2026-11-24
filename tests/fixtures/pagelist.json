@@ -1,0 +1,37 @@
+{
+  "code": 0,
+  "message": "0",
+  "ttl": 1,
+  "data": [
+    {
+      "cid": 763979373,
+      "page": 1,
+      "from": "vupload",
+      "part": "P1 正片",
+      "duration": 289,
+      "vid": "",
+      "weblink": "",
+      "dimension": { "width": 1920, "height": 1080, "rotate": 0 }
+    },
+    {
+      "cid": 763979374,
+      "page": 2,
+      "from": "vupload",
+      "part": "P2 花絮",
+      "duration": 120,
+      "vid": "",
+      "weblink": "",
+      "dimension": { "width": 1920, "height": 1080, "rotate": 0 }
+    },
+    {
+      "cid": 763979375,
+      "page": 3,
+      "from": "vupload",
+      "part": "P3 彩蛋",
+      "duration": 60,
+      "vid": "",
+      "weblink": "",
+      "dimension": { "width": 1920, "height": 1080, "rotate": 0 }
+    }
+  ]
+}

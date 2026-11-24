@@ -1,0 +1,406 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createBiliClient, BiliApiError, DEFAULT_LIMITS } from '../../server/bili-client.js';
+
+const readFixture = (name) =>
+  JSON.parse(readFileSync(join(process.cwd(), 'tests/fixtures', name), 'utf8'));
+
+const foldersSample = readFixture('folders.json');
+const mediaSample = readFixture('resource-list-p1.json');
+const pagelistSample = readFixture('pagelist.json');
+const initSample = readFixture('init-set-cookie.json');
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+/** Mock only the HTTP transport boundary: records calls, replays queued responses. */
+function clientWith(responses, overrides = {}) {
+  const calls = [];
+  let index = 0;
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    const next = responses[index++];
+    if (next === undefined) throw new Error(`unexpected fetch #${index}: ${url}`);
+    if (next instanceof Error) throw next;
+    if (typeof next === 'function') return next(url, init);
+    return next;
+  };
+  const client = createBiliClient({
+    fetchImpl,
+    now: () => 1700000000000,
+    rng: () => 0.5,
+    timeoutMs: 0,
+    sleep: async () => {},
+    ...overrides,
+  });
+  return { client, calls };
+}
+
+const jsonResponse = (body, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+
+const initResponse = () =>
+  new Response('<html>验证码</html>', {
+    status: 200,
+    headers: initSample.setCookie.map((line) => ['set-cookie', line]),
+  });
+
+const COOKIE = 'buvid3=X; b_nut=1; buvid4=Y; _uuid=Z; buvid_fp=W';
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('transport limits', () => {
+  it('allows enough time for cross-region B站 calls', () => {
+    // 8s was too aggressive for a global-region function reaching a CN site.
+    expect(DEFAULT_LIMITS.timeoutMs).toBe(15000);
+  });
+});
+
+describe('bootstrap — anonymous device cookie from the first B站 request', () => {
+  it('requests the space page with nav headers and harvests buvid3/b_nut', async () => {
+    const { client, calls } = clientWith([initResponse()]);
+    const cookie = await client.bootstrap(100000001);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://space.bilibili.com/100000001');
+    expect(calls[0].init.method).toBe('GET');
+    expect(calls[0].init.headers['sec-fetch-dest']).toBe('document');
+    expect(calls[0].init.headers['user-agent']).toContain('Chrome/157.0.8103.79');
+    expect(cookie).toContain(`buvid3=${'DEADBEEF-0000-1111-2222-3333333333334444444infoc'}`);
+    expect(cookie).toContain('b_nut=1700000000');
+    expect(cookie).toContain('buvid4=');
+    expect(cookie).toContain('_uuid=');
+    expect(cookie).toContain('buvid_fp=');
+  });
+
+  it('uses the space root when no mid is known', async () => {
+    const { client, calls } = clientWith([initResponse()]);
+    await client.bootstrap(null);
+    expect(calls[0].url).toBe('https://space.bilibili.com/');
+  });
+
+  it('falls back to locally generated fingerprints when no Set-Cookie is returned', async () => {
+    const { client } = clientWith([new Response('<html></html>')]);
+    const cookie = await client.bootstrap(null);
+    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
+    expect(cookie.split('; ')).toHaveLength(5);
+  });
+
+  it('falls back to get("set-cookie") when getSetCookie is unavailable', async () => {
+    const fakeResponse = {
+      ok: true,
+      status: 200,
+      headers: { get: (name) => (name === 'set-cookie' ? initSample.combined : null) },
+    };
+    const { client } = clientWith([fakeResponse]);
+    const cookie = await client.bootstrap(1);
+    expect(cookie).toContain('b_nut=1700000000');
+  });
+
+  // Regression: the init request commonly returns a captcha / risk-control
+  // page (HTTP 412) for datacenter IPs. Its ONLY purpose is harvesting
+  // Set-Cookie, so a non-2xx status must NOT abort the whole request.
+  it('tolerates a 412 init response and still harvests Set-Cookie', async () => {
+    const response = new Response('<html>验证码</html>', {
+      status: 412,
+      headers: initSample.setCookie.map((line) => ['set-cookie', line]),
+    });
+    const { client, calls } = clientWith([response]);
+    const cookie = await client.bootstrap(100000001);
+    expect(cookie).toContain('buvid3=DEADBEEF-0000-1111-2222-3333333333334444444infoc');
+    expect(cookie).toContain('b_nut=1700000000');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('degrades to local fingerprints on a 403 with no Set-Cookie', async () => {
+    const { client, calls } = clientWith([new Response('', { status: 403 })]);
+    const cookie = await client.bootstrap(null);
+    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
+    expect(cookie.split('; ')).toHaveLength(5);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('still treats a 412 on a JSON API as a fatal error (unaffected)', async () => {
+    const { client, calls } = clientWith([
+      new Response('', { status: 412 }),
+      new Response('', { status: 412 }),
+      new Response('', { status: 412 }),
+    ]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+      name: 'BiliApiError',
+      stage: 'folders',
+      code: 412,
+    });
+    expect(calls).toHaveLength(3);
+  });
+
+  // The init request is best-effort: on platforms whose egress IP is blocked
+  // by B站, it must degrade to locally generated fingerprints instead of
+  // failing the whole feature. It is attempted only once (short timeout).
+  it('degrades to local fingerprints when the init request cannot connect', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { client, calls } = clientWith([new Error('ECONNRESET')]);
+    const cookie = await client.bootstrap(100000001);
+    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
+    expect(cookie.split('; ')).toHaveLength(5);
+    expect(calls).toHaveLength(1);
+    // A safe diagnostic (no cookies/credentials) must be emitted for the log.
+    expect(spy).toHaveBeenCalledWith(
+      expect.stringContaining('bootstrap unavailable'),
+      expect.stringContaining('ECONNRESET'),
+    );
+  });
+
+  it('still harvests cookies after a successful single init attempt', async () => {
+    const { client, calls } = clientWith([initResponse()]);
+    const cookie = await client.bootstrap(1);
+    expect(cookie).toContain('b_nut=1700000000');
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe('fetchFolders — contract-consistent parsing', () => {
+  it('maps the real folder-list sample', async () => {
+    const { client, calls } = clientWith([jsonResponse(foldersSample)]);
+    const result = await client.fetchFolders(100000001, COOKIE);
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/x/v3/fav/folder/created/list-all');
+    expect(url.searchParams.get('up_mid')).toBe('100000001');
+    expect(url.searchParams.get('web_location')).toBe('333.1387');
+    expect(JSON.parse(url.searchParams.get('x-bili-locale-json'))).toEqual({
+      c_locale: { language: 'zh', script: 'Hans' },
+      always_translate: false,
+    });
+    expect(calls[0].init.headers.origin).toBe('https://space.bilibili.com');
+    expect(calls[0].init.headers.referer).toBe(
+      'https://space.bilibili.com/100000001/favlist?ftype=create',
+    );
+    expect(calls[0].init.headers.cookie).toBe(COOKIE);
+    expect(calls[0].init.headers['sec-ch-ua-platform']).toBe('"Linux"');
+    expect(result.count).toBe(2);
+    expect(result.folders).toEqual([
+      { mediaId: 900000001, fid: 90000001, title: '示例UP主', mediaCount: 29 },
+      { mediaId: 900000002, fid: 90000002, title: '示例收藏夹B', mediaCount: 3 },
+    ]);
+  });
+
+  it('surfaces a business error code (-352 risk control) without retrying', async () => {
+    const body = { code: -352, message: '风控校验失败', ttl: 1, data: null };
+    const { client, calls } = clientWith([jsonResponse(body)]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+      name: 'BiliApiError',
+      stage: 'folders',
+      code: -352,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('surfaces -404 (private / missing folder)', async () => {
+    const { client } = clientWith([jsonResponse({ code: -404, message: '啥都木有', ttl: 1, data: null })]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({ stage: 'folders', code: -404 });
+  });
+
+  it('rejects data:null and an empty list cleanly', async () => {
+    const nullClient = clientWith([jsonResponse({ code: 0, message: 'OK', ttl: 1, data: null })]).client;
+    await expect(nullClient.fetchFolders(1, COOKIE)).rejects.toMatchObject({ stage: 'folders' });
+
+    const emptyClient = clientWith([
+      jsonResponse({ code: 0, message: 'OK', ttl: 1, data: { count: 0, list: [], season: null } }),
+    ]).client;
+    await expect(emptyClient.fetchFolders(1, COOKIE)).resolves.toEqual({ count: 0, folders: [] });
+  });
+
+  it('tolerates folders with missing optional fields', async () => {
+    const body = { code: 0, message: 'OK', ttl: 1, data: { count: 1, list: [{ id: 7 }], season: null } };
+    const { client } = clientWith([jsonResponse(body)]);
+    const result = await client.fetchFolders(1, COOKIE);
+    expect(result.folders[0]).toEqual({ mediaId: 7, fid: null, title: '', mediaCount: 0 });
+  });
+
+  it('retries HTTP 412 then reports the folders stage', async () => {
+    const { client, calls } = clientWith([
+      new Response('', { status: 412 }),
+      new Response('', { status: 412 }),
+      new Response('', { status: 412 }),
+    ]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({ stage: 'folders', code: 412 });
+    expect(calls).toHaveLength(3);
+  });
+
+  it('rejects a non-JSON success response', async () => {
+    const { client } = clientWith([new Response('<html>not json</html>')]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({ stage: 'folders', code: 'invalid-json' });
+  });
+});
+
+describe('fetchMediaPage — contract-consistent parsing', () => {
+  it('maps the real 29-video sample and confirms the field is `page`', async () => {
+    const { client, calls } = clientWith([jsonResponse(mediaSample)]);
+    const page = await client.fetchMediaPage(900000001, 1, COOKIE, { mid: 100000001, fid: 90000001 });
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/x/v3/fav/resource/list');
+    expect(url.searchParams.get('media_id')).toBe('900000001');
+    expect(url.searchParams.get('pn')).toBe('1');
+    expect(url.searchParams.get('ps')).toBe('36');
+    expect(url.searchParams.get('order')).toBe('mtime');
+    expect(url.searchParams.get('type')).toBe('0');
+    expect(url.searchParams.get('tid')).toBe('0');
+    expect(url.searchParams.get('platform')).toBe('web');
+    expect(calls[0].init.headers.referer).toBe(
+      'https://space.bilibili.com/100000001/favlist?fid=90000001&ftype=create',
+    );
+    expect(page.info).toMatchObject({ id: 900000001, fid: 90000001, mid: 100000001, title: '示例UP主', mediaCount: 29 });
+    expect(page.medias).toHaveLength(29);
+    expect(page.hasMore).toBe(false);
+    // Regression: doc prose says `pages`, the real field is `page`.
+    expect(page.medias.every((m) => Object.prototype.hasOwnProperty.call(m, 'page'))).toBe(true);
+    expect(page.medias[0]).toMatchObject({
+      id: 428104176,
+      bvid: 'BV1TG411W7yx',
+      page: 1,
+      duration: 289,
+      ugc: { first_cid: 763979373 },
+    });
+  });
+
+  it('propagates has_more=true for pagination', async () => {
+    const body = clone(mediaSample);
+    body.data.has_more = true;
+    const { client } = clientWith([jsonResponse(body)]);
+    const page = await client.fetchMediaPage(1, 2, COOKIE);
+    expect(page.hasMore).toBe(true);
+  });
+
+  it('tolerates an empty medias array', async () => {
+    const body = clone(mediaSample);
+    body.data.medias = [];
+    const { client } = clientWith([jsonResponse(body)]);
+    const page = await client.fetchMediaPage(1, 1, COOKIE);
+    expect(page.medias).toEqual([]);
+  });
+
+  it('tolerates a missing medias field', async () => {
+    const body = clone(mediaSample);
+    delete body.data.medias;
+    const { client } = clientWith([jsonResponse(body)]);
+    const page = await client.fetchMediaPage(1, 1, COOKIE);
+    expect(page.medias).toEqual([]);
+  });
+
+  it('surfaces business errors and data:null', async () => {
+    const errClient = clientWith([jsonResponse({ code: -412, message: '请求被拦截', ttl: 1, data: null })]).client;
+    await expect(errClient.fetchMediaPage(1, 1, COOKIE)).rejects.toMatchObject({ stage: 'media', code: -412 });
+    const nullClient = clientWith([jsonResponse({ code: 0, message: 'OK', ttl: 1, data: null })]).client;
+    await expect(nullClient.fetchMediaPage(1, 1, COOKIE)).rejects.toMatchObject({ stage: 'media' });
+  });
+});
+
+describe('fetchFirstPartDuration — P1 duration from pagelist', () => {
+  it('returns data[0].duration using the video-page referer', async () => {
+    const { client, calls } = clientWith([jsonResponse(pagelistSample)]);
+    const seconds = await client.fetchFirstPartDuration('BV1TG411W7yx', COOKIE);
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/x/player/pagelist');
+    expect(url.searchParams.get('bvid')).toBe('BV1TG411W7yx');
+    expect(url.searchParams.has('web_location')).toBe(false);
+    expect(calls[0].init.headers.origin).toBe('https://www.bilibili.com');
+    expect(calls[0].init.headers.referer).toBe('https://www.bilibili.com/video/BV1TG411W7yx/');
+    expect(seconds).toBe(289);
+  });
+
+  it('rejects an empty data array', async () => {
+    const { client } = clientWith([jsonResponse({ code: 0, message: '0', ttl: 1, data: [] })]);
+    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+      stage: 'pagelist',
+      name: 'BiliApiError',
+    });
+  });
+
+  it('rejects a business error code', async () => {
+    const { client } = clientWith([jsonResponse({ code: -404, message: '稿件不存在', ttl: 1, data: null })]);
+    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+      stage: 'pagelist',
+      code: -404,
+    });
+  });
+
+  it('rejects missing / zero / negative / non-numeric P1 durations', async () => {
+    for (const duration of [undefined, 0, -1, '289', Number.NaN]) {
+      const body = { code: 0, message: '0', ttl: 1, data: [{ cid: 1, page: 1, part: 'P1', duration }] };
+      const { client } = clientWith([jsonResponse(body)]);
+      await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toBeInstanceOf(BiliApiError);
+    }
+  });
+
+  it('rejects after network retries', async () => {
+    const { client, calls } = clientWith([new Error('timeout'), new Error('timeout'), new Error('timeout')]);
+    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+      stage: 'pagelist',
+      code: 'network',
+    });
+    expect(calls).toHaveLength(3);
+  });
+});
+
+describe('fetchAllMediaPages — full pagination', () => {
+  const pageWith = (pn, hasMore) => {
+    const body = clone(mediaSample);
+    body.data.has_more = hasMore;
+    body.data.medias = body.data.medias.slice(0, 3).map((m, i) => ({ ...m, id: pn * 100 + i }));
+    return jsonResponse(body);
+  };
+
+  it('stops after a single page when has_more=false', async () => {
+    const { client, calls } = clientWith([pageWith(1, false)]);
+    const { pages, truncated } = await client.fetchAllMediaPages(1, COOKIE);
+    expect(calls).toHaveLength(1);
+    expect(new URL(calls[0].url).searchParams.get('pn')).toBe('1');
+    expect(pages).toHaveLength(1);
+    expect(truncated).toBe(false);
+  });
+
+  it('follows pn=1,2,3 until has_more=false', async () => {
+    const { client, calls } = clientWith([pageWith(1, true), pageWith(2, true), pageWith(3, false)]);
+    const { pages } = await client.fetchAllMediaPages(1, COOKIE);
+    expect(calls.map((c) => new URL(c.url).searchParams.get('pn'))).toEqual(['1', '2', '3']);
+    expect(pages).toHaveLength(3);
+  });
+
+  it('caps at maxPages', async () => {
+    const { client, calls } = clientWith([pageWith(1, true), pageWith(2, true), pageWith(3, true)]);
+    const { pages, truncated } = await client.fetchAllMediaPages(1, COOKIE, { maxPages: 2 });
+    expect(calls).toHaveLength(2);
+    expect(pages).toHaveLength(2);
+    expect(truncated).toBe(true);
+  });
+
+  it('caps at maxMedias', async () => {
+    const { client, calls } = clientWith([pageWith(1, true), pageWith(2, true)]);
+    const { truncated } = await client.fetchAllMediaPages(1, COOKIE, { maxMedias: 3 });
+    expect(calls).toHaveLength(1);
+    expect(truncated).toBe(true);
+  });
+
+  it('stops early when shouldStop() says the deadline is near', async () => {
+    const { client, calls } = clientWith([pageWith(1, true)]);
+    const { pages, truncated } = await client.fetchAllMediaPages(1, COOKIE, {
+      shouldStop: (pn) => pn > 1,
+    });
+    expect(calls).toHaveLength(1);
+    expect(pages).toHaveLength(1);
+    expect(truncated).toBe(true);
+  });
+
+  it('uses the fid from the first page for subsequent page referers', async () => {
+    const { client, calls } = clientWith([pageWith(1, true), pageWith(2, false)]);
+    await client.fetchAllMediaPages(1, COOKIE, { mid: 100000001 });
+    expect(calls[0].init.headers.referer).toBe(
+      'https://space.bilibili.com/100000001/favlist?ftype=create',
+    );
+    expect(calls[1].init.headers.referer).toBe(
+      'https://space.bilibili.com/100000001/favlist?fid=90000001&ftype=create',
+    );
+  });
+});

@@ -1,0 +1,11 @@
+{
+  "name": "fav-duration",
+  "buildCommand": "npm run build",
+  "installCommand": "npm install",
+  "outputDirectory": "dist",
+  "devCommand": "npm run dev",
+  "nodeVersion": "20.18.0",
+  "cloudFunctions": {
+    "maxDuration": 120
+  }
+}

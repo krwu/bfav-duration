@@ -1,0 +1,79 @@
+# 开发约束（Node / Vitest 版）
+
+本文件适用于本仓库内的所有代码、测试、配置和文档变更。后续开发必须遵守以下约束。
+
+## 1. 测试是实现的一部分
+
+- 新增或修改任何方法、函数、类方法或业务逻辑时，必须同步新增或更新自动化测试。
+- **不依赖外部接口、文件系统、时钟、随机数或进程环境的纯函数**必须有可靠的单元测试，覆盖：
+  - 正常输入与预期输出；
+  - 边界值；
+  - 空值、异常值或非法输入；
+  - 已修复缺陷对应的回归用例。
+- 不得以「仅人工运行验证」「代码简单」或「调用方已有测试」为由省略纯函数测试。
+- 测试必须确定、可重复、**离线**运行；不得访问真实 B 站或任何外部服务。
+- 随机数、时钟、sleep 必须通过参数注入（`rng` / `now` / `sleep`），测试传固定值。
+
+## 2. 外部 API 调用必须使用契约一致的 Mock 验证
+
+- 所有依赖外部 HTTP/API 接口的方法或函数必须有自动化测试。
+- 测试中的 Mock 响应必须与实际接口的返回格式一致，包括：
+  - 顶层字段和嵌套结构；
+  - 字段类型（整数、字符串、数组、`null`）；
+  - 成功响应的 `code` / `data` 等包装层；
+  - 项目需要处理的失败响应、缺字段、空数组和异常响应。
+- Mock 数据应来自 `tests/fixtures/` 中与真实接口结构一致的样本（字段、类型、包装层均需对齐，
+  且已脱敏为 fake 值）；不得为方便测试而编造与接口契约不一致的简化结构。
+- 每个 API 客户端至少覆盖：
+  - 成功响应的解析与字段映射；
+  - API 业务错误码（`code != 0`，含 `-352` / `-404`）；
+  - HTTP/网络错误；
+  - 本项目依赖的边界情形（`data: null`、空 `medias`、缺 `duration`、`page` 字段）。
+- Mock 应替换**网络传输边界**（`createBiliClient({ fetchImpl })`），而不是替换正在测试的业务解析与错误处理逻辑。
+
+## 3. 测试执行要求
+
+- 所有测试通过 `npm test`（即 `vitest run`，Node 环境）运行。
+- 提交前至少运行受改动影响的测试；涉及共享模块、配置、API 客户端或编排逻辑时，必须运行**完整测试集**。
+- 提交前另外运行 `npx tsc --noEmit` 与 `npm run build`，确认类型与构建均通过。
+- 测试失败时不得提交「已验证」的实现；应先修复代码或更新正确的测试预期。
+- 测试命令、结果和未执行测试的原因必须在最终开发说明中如实记录。
+
+## 4. 阶段性本地 Git 提交
+
+- 完成一个可独立验证的关键步骤后，必须先运行对应测试，再创建一次**本地 Git 提交**；不得推送远程仓库，除非用户明确要求。
+- 提交信息使用简洁的 **Conventional Commits** 风格，例如：
+
+```text
+chore: scaffold project and TDD conventions
+feat(core): duration formatting and summary aggregation
+feat(fingerprint): Ubuntu Chrome headers and anonymous device cookies
+test(api): cover missing favorite resource responses
+docs: usage, TDD commands and deployment notes
+```
+
+- 提交前检查工作区，确保不包含凭据、Cookie、数据库、日志、缓存、构建产物（`/dist`、`/node_modules`、
+  `/.edgeone`）或其他运行期文件。`.gitignore` 已排除这些内容。
+- 若 Git 用户身份未配置，应向用户说明这一阻塞项；**不得未经明确授权自行配置 Git 身份**。
+- 不得执行会丢失用户工作区内容的 Git 命令（`git reset --hard`、`git checkout -- .`、强制清理未跟踪文件），除非用户明确要求。
+
+## 5. 完成定义
+
+一个开发任务只有在以下条件满足后才可视为完成：
+
+1. 实现与文档/需求口径一致；
+2. 新增或变更的纯函数已有可靠离线单元测试；
+3. API 相关逻辑已有契约一致的 Mock 测试；
+4. 受影响测试已通过，且完整测试集 `npm test` 全绿；
+5. 关键步骤已经创建本地 Git 提交，或已明确记录无法提交的原因；
+6. 最终说明包含改动文件、验证命令与结果，以及未验证项（如有）。
+
+## 6. 平台约束速查（EdgeOne Makers）
+
+- 前端：Vite SPA（React + TS），构建输出 `dist`，`edgeone.json` 不配 `rewrites`（避免遮蔽 `/api/*`）。
+- 后端：`cloud-functions/api/*.js`，**必须带 `.js` 扩展名**，导出 `onRequestGet`；
+  Node.js v20 运行时，可用 `Response.json()`、全局 `fetch`。
+- **不要**用 Edge Functions（V8、无 Node 内置、禁用 `Response.json()`、CPU 200ms）。
+- 无数据库；本应用不需要 Blob/KV，因此 `edgeone makers dev` 无需登录。
+- 云函数墙钟上限 120s，编排必须带 deadline 保护。
+- 部署前设置 `PAGES_SOURCE=skills`，CLI 需 ≥ 1.7.0；输出访问 URL 必须保留完整查询串。

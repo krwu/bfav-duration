@@ -1,0 +1,33 @@
+{
+  "code": 0,
+  "message": "OK",
+  "ttl": 1,
+  "data": {
+    "count": 2,
+    "list": [
+      {
+        "id": 900000001,
+        "fid": 90000001,
+        "mid": 100000001,
+        "attr": 22,
+        "title": "示例UP主",
+        "fav_state": 0,
+        "media_count": 29,
+        "is_kid_playlist": false,
+        "kid_playlist_desc": ""
+      },
+      {
+        "id": 900000002,
+        "fid": 90000002,
+        "mid": 100000001,
+        "attr": 22,
+        "title": "示例收藏夹B",
+        "fav_state": 0,
+        "media_count": 3,
+        "is_kid_playlist": false,
+        "kid_playlist_desc": ""
+      }
+    ],
+    "season": null
+  }
+}
