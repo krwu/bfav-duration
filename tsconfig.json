@@ -20,6 +20,7 @@
     "shared",
     "server",
     "cloud-functions",
+    "esa",
     "tests",
     "vite.config.ts",
     "vitest.config.ts"

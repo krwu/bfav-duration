@@ -79,6 +79,12 @@ describe('one-click deploy button (Gitee-hosted repository)', () => {
     expect(readme).toContain('dist');
   });
 
+  it('documents Alibaba Cloud ESA Functions and Pages import', () => {
+    expect(readme).toContain('函数和 Pages');
+    expect(readme).toContain('esa.jsonc');
+    expect(readme).toContain('./esa/index.js');
+  });
+
   it('declares the MIT license and links to LICENSE', () => {
     expect(readme).toContain('MIT');
     expect(readme).toContain('LICENSE');

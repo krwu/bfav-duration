@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { getFolders, getSummary, normalizeError } from '../../src/api';
+import { getFolders, getSummary, getMediaPage, getPartDuration, normalizeError } from '../../src/api';
+import { SESSION_HEADER } from '../../shared/session.js';
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -54,9 +55,10 @@ describe('getFolders', () => {
       jsonResponse({ ok: true, mid: 100000001, count: 2, folders: [{ mediaId: 1, fid: 1, title: 'A', mediaCount: 2 }] }),
     );
     const result = await getFolders(100000001, fetchImpl as unknown as typeof fetch);
-    expect(fetchImpl).toHaveBeenCalledWith('/api/folders?mid=100000001');
+    expect(fetchImpl).toHaveBeenCalledWith('/api/folders?mid=100000001', { headers: {} });
     expect(result.count).toBe(2);
     expect(result.folders[0].title).toBe('A');
+    expect(result.session).toBeNull();
   });
 
   it('throws a friendly message on a 502', async () => {
@@ -78,13 +80,15 @@ describe('getSummary', () => {
   it('encodes mediaId/allParts/mid into the query', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse(summary));
     await getSummary({ mediaId: 900000001, allParts: false, mid: 100000001 }, fetchImpl as unknown as typeof fetch);
-    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=900000001&allParts=0&mid=100000001');
+    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=900000001&allParts=0&mid=100000001', {
+      headers: {},
+    });
   });
 
   it('omits mid when not provided', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse(summary));
     await getSummary({ mediaId: 1, allParts: true }, fetchImpl as unknown as typeof fetch);
-    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=1&allParts=1');
+    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=1&allParts=1', { headers: {} });
   });
 
   it('returns the summary payload', async () => {
@@ -98,5 +102,39 @@ describe('getSummary', () => {
     await expect(
       getSummary({ mediaId: 1, allParts: false }, fetchImpl as unknown as typeof fetch),
     ).rejects.toThrow('私密');
+  });
+});
+
+describe('getMediaPage / getPartDuration', () => {
+  it('sends the session header and returns medias', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({
+        ok: true,
+        pn: 1,
+        hasMore: false,
+        info: { title: '示例UP主' },
+        medias: [],
+        session: 'tok',
+      }),
+    );
+    const result = await getMediaPage(
+      { mediaId: 900000001, pn: 1, mid: 100000001, session: 'tok' },
+      fetchImpl as unknown as typeof fetch,
+    );
+    expect(fetchImpl).toHaveBeenCalledWith('/api/media-page?mediaId=900000001&pn=1&mid=100000001', {
+      headers: { [SESSION_HEADER]: 'tok' },
+    });
+    expect(result.session).toBe('tok');
+    expect(result.hasMore).toBe(false);
+  });
+
+  it('requests a single pagelist duration', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, bvid: 'BV1TG411W7yx', duration: 289 }));
+    const result = await getPartDuration(
+      { bvid: 'BV1TG411W7yx' },
+      fetchImpl as unknown as typeof fetch,
+    );
+    expect(fetchImpl).toHaveBeenCalledWith('/api/part-duration?bvid=BV1TG411W7yx', { headers: {} });
+    expect(result.duration).toBe(289);
   });
 });

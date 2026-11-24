@@ -21,3 +21,13 @@ export function parseAllParts(value) {
   if (value == null) return false;
   return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
 }
+
+/**
+ * B 站 BV 号：`BV` + 10 位不含 0/I/O/l 的 Base58 字符。
+ * @param {string|null|undefined} value
+ * @returns {string|null}
+ */
+export function parseBvid(value) {
+  if (typeof value !== 'string') return null;
+  return /^BV[1-9A-HJ-NP-Za-km-z]{8,12}$/.test(value) ? value : null;
+}

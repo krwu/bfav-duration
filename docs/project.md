@@ -1,9 +1,9 @@
 # fav-duration —— B 站收藏夹视频时长统计（技术方案与实施记录）
 
 > 状态：**方案定稿，进入实施**
-> 目标平台：Tencent EdgeOne Makers（全栈、移动布局优先 SPA）
+> 目标平台：Tencent EdgeOne Makers 与阿里云 ESA 函数和 Pages（全栈、移动布局优先 SPA，Node.js 24.18.0）
 > 接口契约：见本文 §2；接口样本（已脱敏为 fake 值）见 `tests/fixtures/`
-> 平台约束参考：EdgeOne Makers 官方文档与技能包
+> 平台约束参考：EdgeOne Makers 官方文档与技能包；阿里云 ESA 函数和 Pages 文档
 
 ---
 
@@ -21,12 +21,12 @@
 
 | # | 决策 |
 |---|---|
-| 1 | **Vite SPA(React+TS) + Node.js Cloud Functions**；静态 `dist` + `cloud-functions/api/*.js` |
+| 1 | **Vite SPA(React+TS) + Node.js 24**；静态 `dist` + EdgeOne `cloud-functions/api/*.js` + ESA `esa/index.js` |
 | 2 | **Vitest + 严格契约 Mock**（口径见 `AGENTS.md`）+ **git init** + 分阶段 Conventional Commits |
 | 3 | **每次回源 `space.bilibili.com/<mid>` 抓 `Set-Cookie` 的 `buvid3`/`b_nut`** + **本地生成 `buvid4`/`_uuid`/`buvid_fp`** 一并发送 |
 | 4 | **HTTP/2 伪头交给 fetch/undici 运行时自动生成**；显式补齐全部普通头并单测断言；代码中**不**手写 `:authority` 等 |
 | 5 | **`page>1` 判定多 P**；默认只统计 1P → `x/player/pagelist?bvid=` 取 `data[0].duration`；开启「统计多 P」→ 直接用 `medias[].duration` |
-| 6 | **全量分页**（`ps=36` 循环至 `has_more=false`）+ **受控并发(5)+抖动** + **105s deadline 保护**，一次性返回 |
+| 6 | **浏览器分页**（`/api/media-page` + 可选 `/api/part-duration`）+ **受控并发(5)+抖动**；EdgeOne 仍保留一次性 `/api/summary`（105s deadline） |
 | 7 | **聚合 + 明细 + 跳过数**；localStorage 存 `mid` / `mediaId` / `allParts` |
 | 8 | 交付到 **代码 + 真实部署**（含本地 dev 预览与线上冒烟） |
 
@@ -41,14 +41,16 @@
 ## 1. 总体架构
 
 ```
-浏览器(移动优先 SPA) ──同源 fetch──► EdgeOne Makers
-   /                ├── 静态: dist/index.html + assets
-   /api/folders     └── Cloud Function (Node.js 24)
-   /api/summary         └─► 回源 space.bilibili.com (取 Set-Cookie)
-                            └─► api.bilibili.com (带 Ubuntu Chrome 指纹 + Cookie)
+浏览器(移动优先 SPA)
+   /                    静态: dist/index.html + assets
+   /api/folders         Node.js 24 入口（EdgeOne onRequestGet / ESA fetch）
+   /api/media-page          └─► 一页收藏夹列表
+   /api/part-duration       └─► 一条 pagelist
+   （浏览器 flattenMedias + buildSummary）
+EdgeOne 另保留 /api/summary 一次性编排（105s deadline）
 ```
 
-**选型理由**：纯 SPA 无需 SSR，Vite 构建到 `dist` 无需平台适配器；后端用 Cloud Functions（Node.js 24、完整 npm、全局 `fetch`、`Response.json()` 可用、120s 墙钟），而非 Edge Functions（V8、CPU 200ms、**禁用 `Response.json()`**、无 Node 内置）。前后端同源，无需 CORS。**不配 `rewrites`**：本应用无客户端路由，catch-all rewrite 反而有遮蔽 `/api/*` 的风险。
+**选型理由**：纯 SPA 无需 SSR，Vite 构建到 `dist` 无需平台适配器。两端都是 Node.js 24（`fetch` / `Response.json()`）。ESA 单次执行的上游 `fetch` 次数有限，页面把统计拆成短请求；EdgeOne 云函数仍提供一次性 `/api/summary`。前后端同源，无需 CORS。`edgeone.json` 不配 `rewrites`；ESA 用 `notFoundStrategy: singlePageApplication` 只接管导航请求。
 
 ### 1.1 目录结构
 
@@ -56,17 +58,20 @@
 fav-duration/
 ├── AGENTS.md                    # Node/Vitest 版 TDD 约定
 ├── README.md                    # 用法 / 测试 / 部署说明
-├── package.json                 # type: module
+├── package.json                 # type: module；engines.node 24.18.0
 ├── vite.config.ts               # base: process.env.EDGEONE_PREVIEW_ASSET_PREFIX
 ├── tsconfig.json                # allowJs: true（复用 shared/*.js）
 ├── vitest.config.ts
-├── edgeone.json                 # buildCommand / outputDirectory / 不配 rewrites
+├── edgeone.json                 # buildCommand / outputDirectory / nodeVersion 24.18.0
+├── esa.jsonc                    # ESA Pages：dist + SPA + entry ./esa/index.js
+├── esa/index.js                 # Node 24 fetch 路由（短 API）
 ├── .gitignore                   # node_modules/ dist/ .edgeone/ coverage/ .env
 ├── index.html                   # 最后写（技能包要求）
 ├── src/                         # 前端 TS/TSX
 │   ├── main.tsx  App.tsx  styles.css
 │   ├── reducer.ts               # 纯状态机（可离线单测）
 │   ├── api.ts                   # /api/* 封装 + 错误归一化
+│   ├── collect-summary.ts       # 浏览器分页编排
 │   ├── storage.ts               # localStorage（可注入 store，try/catch 降级）
 │   └── format.ts                # 前端展示层格式化
 ├── shared/                      # 前后端共用，ESM .js + JSDoc（无 Node/浏览器 API）
@@ -74,16 +79,19 @@ fav-duration/
 │   ├── summary.js               # resolveDuration / buildSummary
 │   ├── fingerprint.js           # UA / buildApiHeaders / buildNavHeaders / genUuid / genBuvidFp / buildCookie
 │   ├── bili-query.js            # x-bili-* / web_location 查询串
+│   ├── session.js               # 匿名 Cookie ↔ x-fav-session
 │   └── types.js                 # JSDoc typedef
 ├── server/                      # 后端逻辑，ESM .js（可独立 Vitest）
 │   ├── bili-client.js           # bootstrap / fetchFolders / fetchMediaPage / fetchFirstPartDuration
-│   ├── summary-service.js       # 分页编排 + 并发池 + deadline + 汇总
-│   ├── handlers.js              # handleFolders / handleSummary（校验 + 错误映射）
+│   ├── summary-service.js       # 一次性分页编排 + 并发池 + deadline + 汇总
+│   ├── handlers.js              # folders / summary / media-page / part-duration
 │   └── concurrency.js           # mapWithConcurrency（纯函数，注入 sleep）
 ├── cloud-functions/
 │   └── api/
 │       ├── folders.js           # 薄壳: onRequestGet → handleFolders
-│       └── summary.js           # 薄壳: onRequestGet → handleSummary
+│       ├── summary.js           # 薄壳: onRequestGet → handleSummary
+│       ├── media-page.js        # 薄壳: onRequestGet → handleMediaPage
+│       └── part-duration.js     # 薄壳: onRequestGet → handlePartDuration
 ├── tests/
 │   ├── fixtures/                # 逐字段照抄 docs 真实样本并脱敏
 │   │   ├── init-set-cookie.json
@@ -104,9 +112,10 @@ fav-duration/
 
 | 项 | 值 |
 |---|---|
-| `package.json` | `type: module`；`dev: vite --host 0.0.0.0`；`build: tsc --noEmit && vite build`；`test: vitest run` |
+| `package.json` | `type: module`；`engines.node: 24.18.0`；`dev: vite --host 0.0.0.0`；`build: tsc --noEmit && vite build`；`test: vitest run` |
 | 依赖 | 前端 `react`/`react-dom`；devDeps `vite`/`@vitejs/plugin-react`/`typescript`/`vitest`/`@types/*`。**云函数零 npm 依赖**（只用全局 `fetch`/`Response`/`URLSearchParams`） |
-| `edgeone.json` | `{"buildCommand":"npm run build","outputDirectory":"dist","devCommand":"npm run dev"}` |
+| `edgeone.json` | `{"buildCommand":"npm run build","outputDirectory":"dist","devCommand":"npm run dev","nodeVersion":"24.18.0"}` |
+| `esa.jsonc` | `entry: ./esa/index.js`，`assets.directory: ./dist`，`notFoundStrategy: singlePageApplication` |
 | `vite.config.ts` | `base: process.env.EDGEONE_PREVIEW_ASSET_PREFIX`（未定义时 Vite 视为 `/`，部署无需特例） |
 | `.gitignore` | `node_modules/ dist/ .edgeone/ coverage/ .env .DS_Store`（`.edgeone/` 可能含 `--local` 凭据，必须排除） |
 | `.env.example` | **不需要**——本应用不使用 AI Gateway |

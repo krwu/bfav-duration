@@ -1,0 +1,10 @@
+{
+  "name": "fav-duration",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "entry": "./esa/index.js",
+  "assets": {
+    "directory": "./dist",
+    "notFoundStrategy": "singlePageApplication"
+  }
+}

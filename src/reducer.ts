@@ -50,6 +50,12 @@ export interface StoredValues {
   allParts?: boolean;
 }
 
+export interface CollectProgress {
+  phase: 'pages' | 'parts';
+  loaded: number;
+  total?: number;
+}
+
 export interface State {
   step: Step;
   mode: Mode;
@@ -60,6 +66,8 @@ export interface State {
   folderTitle: string;
   folders: Folder[];
   allParts: boolean;
+  session: string | null;
+  progress: CollectProgress | null;
   summary: Summary | null;
   error: string | null;
 }
@@ -69,12 +77,13 @@ export type Action =
   | { type: 'SET_MID_INPUT'; value: string }
   | { type: 'SET_FAVID_INPUT'; value: string }
   | { type: 'SUBMIT_MID'; mid: number }
-  | { type: 'FOLDERS_OK'; folders: Folder[] }
+  | { type: 'FOLDERS_OK'; folders: Folder[]; session?: string | null }
   | { type: 'FOLDERS_FAIL'; message: string }
   | { type: 'SELECT_FOLDER'; folder: Folder }
   | { type: 'SUBMIT_FAVID'; mediaId: number; mid?: number | null }
   | { type: 'TOGGLE_ALL_PARTS' }
   | { type: 'START' }
+  | { type: 'PROGRESS'; progress: CollectProgress }
   | { type: 'SUMMARY_OK'; summary: Summary }
   | { type: 'SUMMARY_FAIL'; message: string }
   | { type: 'BACK_TO_CONFIG' }
@@ -92,6 +101,8 @@ export function createInitialState(stored: StoredValues = {}): State {
     folderTitle: '',
     folders: [],
     allParts: stored.allParts ?? false,
+    session: null,
+    progress: null,
     summary: null,
     error: null,
   };
@@ -115,7 +126,12 @@ export function reducer(state: State, action: Action): State {
         error: null,
       };
     case 'FOLDERS_OK':
-      return { ...state, step: 'selectFolder', folders: action.folders };
+      return {
+        ...state,
+        step: 'selectFolder',
+        folders: action.folders,
+        session: action.session ?? state.session,
+      };
     case 'FOLDERS_FAIL':
       return { ...state, step: 'error', error: action.message };
     case 'SELECT_FOLDER':
@@ -138,13 +154,15 @@ export function reducer(state: State, action: Action): State {
     case 'TOGGLE_ALL_PARTS':
       return { ...state, allParts: !state.allParts };
     case 'START':
-      return { ...state, step: 'loading', error: null };
+      return { ...state, step: 'loading', error: null, progress: { phase: 'pages', loaded: 0 } };
+    case 'PROGRESS':
+      return { ...state, progress: action.progress };
     case 'SUMMARY_OK':
-      return { ...state, step: 'result', summary: action.summary };
+      return { ...state, step: 'result', summary: action.summary, progress: null };
     case 'SUMMARY_FAIL':
-      return { ...state, step: 'error', error: action.message };
+      return { ...state, step: 'error', error: action.message, progress: null };
     case 'BACK_TO_CONFIG':
-      return { ...state, step: 'config', error: null };
+      return { ...state, step: 'config', error: null, progress: null };
     case 'BACK_TO_INPUT':
       return {
         ...state,
@@ -152,7 +170,9 @@ export function reducer(state: State, action: Action): State {
         mediaId: null,
         folderTitle: '',
         folders: [],
+        session: null,
         summary: null,
+        progress: null,
         error: null,
       };
     case 'RESET':

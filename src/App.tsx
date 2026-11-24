@@ -1,8 +1,9 @@
-import { useEffect, useReducer, useState, type FormEvent } from 'react';
+import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
 import { createInitialState, reducer, type Folder } from './reducer';
 import { loadValues, saveValues } from './storage';
 import { resolveSubmission } from './input';
-import { getFolders, getSummary } from './api';
+import { getFolders } from './api';
+import { collectSummary } from './collect-summary';
 import { sourceLabel } from './format';
 
 const messageOf = (error: unknown): string =>
@@ -11,6 +12,7 @@ const messageOf = (error: unknown): string =>
 export default function App() {
   const [state, dispatch] = useReducer(reducer, undefined, () => createInitialState(loadValues()));
   const [fieldError, setFieldError] = useState<string | null>(null);
+  const runIdRef = useRef(0);
 
   // Persist mid / folder id / the multi-part toggle so returning users are
   // prefilled. Best-effort: storage.ts swallows private-mode errors.
@@ -38,12 +40,12 @@ export default function App() {
     saveValues({ mid: submission.normalized });
     dispatch({ type: 'SUBMIT_MID', mid: submission.mid });
     try {
-      const { folders } = await getFolders(submission.mid);
+      const { folders, session } = await getFolders(submission.mid);
       if (folders.length === 0) {
         dispatch({ type: 'FOLDERS_FAIL', message: '该用户没有公开收藏夹' });
         return;
       }
-      dispatch({ type: 'FOLDERS_OK', folders });
+      dispatch({ type: 'FOLDERS_OK', folders, session });
     } catch (error) {
       dispatch({ type: 'FOLDERS_FAIL', message: messageOf(error) });
     }
@@ -71,17 +73,34 @@ export default function App() {
 
   async function start() {
     if (state.mediaId === null) return;
+    const runId = runIdRef.current + 1;
+    runIdRef.current = runId;
     dispatch({ type: 'START' });
     try {
-      const summary = await getSummary({
-        mediaId: state.mediaId,
-        allParts: state.allParts,
-        mid: state.mid,
-      });
+      const summary = await collectSummary(
+        {
+          mediaId: state.mediaId,
+          allParts: state.allParts,
+          mid: state.mid,
+          session: state.session,
+        },
+        {
+          onProgress: (progress) => {
+            if (runIdRef.current !== runId) return;
+            dispatch({ type: 'PROGRESS', progress });
+          },
+        },
+      );
+      if (runIdRef.current !== runId) return;
       dispatch({ type: 'SUMMARY_OK', summary });
     } catch (error) {
+      if (runIdRef.current !== runId) return;
       dispatch({ type: 'SUMMARY_FAIL', message: messageOf(error) });
     }
+  }
+
+  function abandonInFlight() {
+    runIdRef.current += 1;
   }
 
   const isMid = state.mode === 'mid';
@@ -173,7 +192,14 @@ export default function App() {
                 </li>
               ))}
             </ul>
-            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => {
+                abandonInFlight();
+                dispatch({ type: 'BACK_TO_INPUT' });
+              }}
+            >
               重新输入
             </button>
           </section>
@@ -200,7 +226,14 @@ export default function App() {
             <button className="primary" type="button" onClick={start}>
               开始统计
             </button>
-            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => {
+                abandonInFlight();
+                dispatch({ type: 'BACK_TO_INPUT' });
+              }}
+            >
               更换收藏夹
             </button>
           </section>
@@ -209,7 +242,11 @@ export default function App() {
         {state.step === 'loading' && (
           <section className="card center">
             <div className="spinner" />
-            <p>正在统计时长，多 P 视频需要逐条查询，请稍候…</p>
+            <p>
+              {state.progress?.phase === 'parts'
+                ? `正在查询多 P 时长（${state.progress.loaded}/${state.progress.total ?? 0}）…`
+                : `已读取 ${state.progress?.loaded ?? 0} 条…`}
+            </p>
           </section>
         )}
 
@@ -221,13 +258,21 @@ export default function App() {
             <button
               className="primary"
               type="button"
-              onClick={() =>
-                dispatch({ type: state.mediaId === null ? 'BACK_TO_INPUT' : 'BACK_TO_CONFIG' })
-              }
+              onClick={() => {
+                abandonInFlight();
+                dispatch({ type: state.mediaId === null ? 'BACK_TO_INPUT' : 'BACK_TO_CONFIG' });
+              }}
             >
               返回修改
             </button>
-            <button className="ghost" type="button" onClick={() => dispatch({ type: 'BACK_TO_INPUT' })}>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => {
+                abandonInFlight();
+                dispatch({ type: 'BACK_TO_INPUT' });
+              }}
+            >
               重新输入
             </button>
           </section>
@@ -238,7 +283,10 @@ export default function App() {
             summary={state.summary}
             mediaId={state.mediaId}
             onRetry={start}
-            onChange={() => dispatch({ type: 'BACK_TO_INPUT' })}
+            onChange={() => {
+              abandonInFlight();
+              dispatch({ type: 'BACK_TO_INPUT' });
+            }}
           />
         )}
       </main>

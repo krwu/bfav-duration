@@ -27,6 +27,8 @@ describe('createInitialState', () => {
     expect(state.allParts).toBe(false);
     expect(state.folders).toEqual([]);
     expect(state.summary).toBeNull();
+    expect(state.session).toBeNull();
+    expect(state.progress).toBeNull();
     expect(state.error).toBeNull();
   });
 
@@ -74,9 +76,10 @@ describe('reducer — input handling', () => {
 
   it('FOLDERS_OK moves to selectFolder; FOLDERS_FAIL moves to error', () => {
     const loading = reducer(createInitialState(), { type: 'SUBMIT_MID', mid: 1 });
-    const ok = reducer(loading, { type: 'FOLDERS_OK', folders: [folder] });
+    const ok = reducer(loading, { type: 'FOLDERS_OK', folders: [folder], session: 'tok' });
     expect(ok.step).toBe('selectFolder');
     expect(ok.folders).toEqual([folder]);
+    expect(ok.session).toBe('tok');
     const fail = reducer(loading, { type: 'FOLDERS_FAIL', message: '风控' });
     expect(fail.step).toBe('error');
     expect(fail.error).toBe('风控');
@@ -136,9 +139,13 @@ describe('reducer — statistics flow', () => {
     const loading = reducer(config, { type: 'START' });
     expect(loading.step).toBe('loading');
     expect(loading.error).toBeNull();
-    const result = reducer(loading, { type: 'SUMMARY_OK', summary });
+    expect(loading.progress).toEqual({ phase: 'pages', loaded: 0 });
+    const progressed = reducer(loading, { type: 'PROGRESS', progress: { phase: 'parts', loaded: 2, total: 3 } });
+    expect(progressed.progress).toEqual({ phase: 'parts', loaded: 2, total: 3 });
+    const result = reducer(progressed, { type: 'SUMMARY_OK', summary });
     expect(result.step).toBe('result');
     expect(result.summary).toEqual(summary);
+    expect(result.progress).toBeNull();
   });
 
   it('SUMMARY_FAIL moves to error with a friendly message', () => {
@@ -170,6 +177,8 @@ describe('reducer — statistics flow', () => {
     expect(back.mediaId).toBeNull();
     expect(back.folders).toEqual([]);
     expect(back.summary).toBeNull();
+    expect(back.session).toBeNull();
+    expect(back.progress).toBeNull();
     expect(back.midInput).toBe('100000001');
   });
 

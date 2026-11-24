@@ -68,12 +68,24 @@ docs: usage, TDD commands and deployment notes
 5. 关键步骤已经创建本地 Git 提交，或已明确记录无法提交的原因；
 6. 最终说明包含改动文件、验证命令与结果，以及未验证项（如有）。
 
-## 6. 平台约束速查（EdgeOne Makers）
+## 6. 平台约束速查
+
+两端运行时统一为 **Node.js 24.18.0**（`package.json` `engines.node` 与 `edgeone.json` `nodeVersion` 必须一致）。
+
+### EdgeOne Makers
 
 - 前端：Vite SPA（React + TS），构建输出 `dist`，`edgeone.json` 不配 `rewrites`（避免遮蔽 `/api/*`）。
 - 后端：`cloud-functions/api/*.js`，**必须带 `.js` 扩展名**，导出 `onRequestGet`；
   Node.js 24 运行时，可用 `Response.json()`、全局 `fetch`。
 - **不要**用 Edge Functions（V8、无 Node 内置、禁用 `Response.json()`、CPU 200ms）。
 - 无数据库；本应用不需要 Blob/KV，因此 `edgeone makers dev` 无需登录。
-- 云函数墙钟上限 120s，编排必须带 deadline 保护。
+- 云函数墙钟上限 120s，一次性 `/api/summary` 编排必须带 deadline 保护。
 - 部署前设置 `PAGES_SOURCE=skills`，CLI 需 ≥ 1.7.0；输出访问 URL 必须保留完整查询串。
+
+### 阿里云 ESA 函数和 Pages
+
+- 配置：根目录 `esa.jsonc`，`assets.directory` 为 `./dist`，`notFoundStrategy` 为 `singlePageApplication`。
+- 入口：`esa/index.js` 导出 `fetch(request, context, env)`，Node 24 直接加载 ESM，不打包。
+- 只路由 `/api/folders`、`/api/media-page`、`/api/part-duration`；不挂一次性 `/api/summary`。
+- 单次执行限制上游 `fetch` 次数，且约 10 秒无响应会 504。入口使用本地指纹会话、`retries: 0`、`timeoutMs: 8000`。
+- 页面在浏览器里分页拉取并本地聚合。不需要 KV / Blob / 环境变量。

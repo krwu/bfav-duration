@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parsePositiveId, parseAllParts } from '../../shared/validate.js';
+import { parsePositiveId, parseAllParts, parseBvid } from '../../shared/validate.js';
 
 describe('parsePositiveId', () => {
   it.each(['1', '100000001', '900000001'])('accepts %s', (value) => {
@@ -22,4 +22,17 @@ describe('parseAllParts', () => {
   it.each([null, undefined, '', '0', 'false', 'no', 'random'])('treats %s as false', (value) => {
     expect(parseAllParts(value)).toBe(false);
   });
+});
+
+describe('parseBvid', () => {
+  it.each(['BV1TG411W7yx', 'BV1pBxjeGEPb', 'BV1L411j7PU'])('accepts %s', (value) => {
+    expect(parseBvid(value)).toBe(value);
+  });
+
+  it.each([null, undefined, '', 'bv1TG411W7yx', 'BV1', 'AV1TG411W7yx', 'BV1TG411W7yx!', ' BV1TG411W7yx'])(
+    'rejects %s',
+    (value) => {
+      expect(parseBvid(value)).toBeNull();
+    },
+  );
 });

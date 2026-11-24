@@ -1,10 +1,10 @@
 # fav-duration
 
-统计 Bilibili 指定收藏夹内视频总时长的移动优先 SPA，部署在 **Tencent EdgeOne Makers**。
+统计 Bilibili 指定收藏夹内视频总时长的移动优先 SPA，可部署在 **Tencent EdgeOne Makers** 或 **阿里云 ESA 函数和 Pages**。两端运行时均为 **Node.js 24.18.0**。
 
 仓库：<https://gitee.com/krwu/bfav-duration> · 协议：[MIT](./LICENSE)
 
-## 一键部署
+## 一键部署（EdgeOne Makers）
 
 [![使用 EdgeOne Makers 部署](https://cdnstatic.tencentcs.com/edgeone/pages/deploy.svg)](https://console.cloud.tencent.com/edgeone/makers/new?repository-url=https%3A%2F%2Fgitee.com%2Fkrwu%2Fbfav-duration&project-name=fav-duration&install-command=npm%20install&build-command=npm%20run%20build&output-directory=dist)
 
@@ -25,6 +25,18 @@
 3. 构建配置填 `npm install` / `npm run build` / 输出目录 `dist`（`edgeone.json` 通常会自动带出），点「立即创建」。
 
 > **仓库地址**：`https://gitee.com/krwu/bfav-duration`（克隆用 `https://gitee.com/krwu/bfav-duration.git`）。按钮里的 `repository-url` 使用不带 `.git` 的仓库页面地址，与官方部署按钮示例的格式一致。
+
+## 部署到阿里云函数和 Pages
+
+1. 开通 [ESA 函数和 Pages](https://help.aliyun.com/zh/edge-security-acceleration/esa/user-guide/what-is-functions-and-pages/)。
+2. 打开控制台 **边缘计算和 AI → 函数和 Pages → 创建**，选择导入 Git 仓库（产品支持 **Gitee** 与 GitHub）。
+3. 选择本仓库，生产分支 `main`。构建命令与静态目录已写在 [`esa.jsonc`](./esa.jsonc)（`npm install` / `npm run build` / `./dist`，入口 `./esa/index.js`），一般无需再填。
+4. 构建环境的 Node.js 版本由 [`package.json`](./package.json) 的 `engines.node` 固定为 `24.18.0`。
+5. 开始部署。同样不需要 Token、环境变量、KV 或数据库。
+
+部署完成后访问 `https://<你的域名>/api/folders?mid=100000001`，应返回 JSON 而不是 HTML。预览域名需要控制台给出的临时 token，在浏览器里打开。
+
+本地可用 `npx esa-cli dev` 联调（无需登录即可调试）。线上发布用 `esa-cli commit` / `esa-cli deploy`，需要阿里云 AK/SK，不要把密钥写入仓库。
 
 ## 功能
 
@@ -86,6 +98,8 @@ edgeone makers deploy --anonymous --json
 
 - 匿名只能读取**公开**收藏夹；私密夹 / 不存在的夹会显示友好提示。
 - 预览域名 `*.edgeone.cool` 的访问链接需要**在真实浏览器中打开**（网关用 JS 校验 `eo_token` 并换取 cookie）；`curl` 会得到 401，属预期行为，不是应用故障。
+- 阿里云 ESA 预览域名同样需要控制台下发的临时 token；`curl` 未带 token 时无法访问预览站。
+- ESA 单次函数执行的上游 `fetch` 次数有限。页面把收藏夹分页拆成多次短请求，因此大收藏夹也可以统计；一次性的 `/api/summary` 仅在 EdgeOne 上保留。
 
 ## License
 

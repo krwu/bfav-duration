@@ -67,6 +67,39 @@ describe('Git-based one-click deploy configuration', () => {
     expect(cfg.nodeVersion).toBe('24.18.0');
   });
 
+  it('pins Node.js 24.18.0 for both EdgeOne and ESA', () => {
+    const pkg = readJson('package.json');
+    const engines = pkg.engines as { node?: string };
+    const edgeone = readJson('edgeone.json');
+    expect(engines.node).toBe('24.18.0');
+    expect(edgeone.nodeVersion).toBe(engines.node);
+  });
+
+  it('esa.jsonc hosts dist as an SPA and points at the Node 24 entry', () => {
+    const cfg = readJson('esa.jsonc');
+    expect(cfg.name).toBe('fav-duration');
+    expect(cfg.installCommand).toBe('npm install');
+    expect(cfg.buildCommand).toBe('npm run build');
+    expect(cfg.entry).toBe('./esa/index.js');
+    const assets = cfg.assets as { directory?: string; notFoundStrategy?: string };
+    expect(assets.directory).toBe('./dist');
+    expect(assets.notFoundStrategy).toBe('singlePageApplication');
+    expect(cfg.rewrites).toBeUndefined();
+  });
+
+  it('ESA entry exports fetch and only routes the short APIs', () => {
+    const source = read('esa/index.js');
+    expect(source).toContain('export default');
+    expect(source).toContain('async fetch');
+    expect(source).toContain("path === '/api/folders'");
+    expect(source).toContain("path === '/api/media-page'");
+    expect(source).toContain("path === '/api/part-duration'");
+    expect(source).not.toContain('/api/summary');
+    expect(source).toContain('localSessionOnly: true');
+    expect(source).toContain('retries: 0');
+    expect(source).toContain('timeoutMs: 8000');
+  });
+
   it('cloud function maxDuration covers the orchestrator deadline', async () => {
     const cfg = readJson('edgeone.json');
     // `cloudFunctions.nodejs.maxDuration` is deprecated by CLI 1.7.2;
@@ -91,8 +124,8 @@ describe('Phase 5 — Cloud Function file-structure contract', () => {
     }
   });
 
-  it('folders.js and summary.js export onRequestGet', () => {
-    for (const name of ['folders.js', 'summary.js']) {
+  it('folders.js, summary.js, media-page.js and part-duration.js export onRequestGet', () => {
+    for (const name of ['folders.js', 'summary.js', 'media-page.js', 'part-duration.js']) {
       const source = read(`cloud-functions/api/${name}`);
       expect(source).toContain('export async function onRequestGet');
       expect(source).toContain('handle');
