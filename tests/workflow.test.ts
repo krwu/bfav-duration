@@ -87,16 +87,26 @@ describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
     expect(raw).not.toMatch(/[A-Za-z0-9_-]{32,}/);
   });
 
-  it('selects deploy env by branch: main -> preview, release -> production', () => {
-    const joined = allCommands().join('\n');
-    // Branch-based dispatch via GITEE_BRANCH.
+  it('selects deploy env strictly: main -> preview, release -> production, others skipped', () => {
+    const commands = allCommands();
+    const joined = commands.join('\n');
     expect(joined).toContain('${GITEE_BRANCH}');
     expect(joined).toContain('preview');
     expect(joined).toContain('production');
-    // Both environments are actually reachable through the deploy command.
-    const deploys = allCommands().filter((c) => c.includes('edgeone makers deploy'));
-    expect(deploys.length).toBeGreaterThan(0);
-    const deployText = deploys.join('\n');
-    expect(deployText).toMatch(/-e\s+("?\$\{?[A-Za-z_]+\}?"?)/);
+
+    // Strict dispatch: explicit main/release arms plus a catch-all skip.
+    const caseCmd = commands.find((c) => c.includes('case'));
+    expect(caseCmd, 'branch dispatch must use a strict case statement').toBeTruthy();
+    expect(caseCmd).toMatch(/main\)/);
+    expect(caseCmd).toMatch(/release\)/);
+    expect(caseCmd).toMatch(/\*\)/);
+    expect(caseCmd).toMatch(/exit\s+0/);
+
+    // No loose fallback that would deploy production for any other branch.
+    expect(joined).not.toContain('else DEPLOY_ENV=production');
+
+    const deploys = commands.filter((c) => c.includes('edgeone makers deploy'));
+    expect(deploys).toHaveLength(1);
+    expect(deploys[0]).toContain('${DEPLOY_ENV}');
   });
 });

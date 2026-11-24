@@ -19,8 +19,8 @@ stages:
     - npm run build
     # EDGEONE_API_TOKEN 通过 ref_variable 注入，此处仅判断是否已注入，不回显。
     - 'test -n "${EDGEONE_API_TOKEN}"'
-    # 按触发分支选择部署环境：main -> preview，release -> production。
-    - 'if [ "${GITEE_BRANCH}" = "main" ]; then DEPLOY_ENV=preview; else DEPLOY_ENV=production; fi'
+    # 严格按触发分支选择部署环境：main -> preview，release -> production，其它 -> 跳过。
+    - 'case "${GITEE_BRANCH}" in main) DEPLOY_ENV=preview ;; release) DEPLOY_ENV=production ;; *) echo "branch=${GITEE_BRANCH} ignored"; exit 0 ;; esac'
     - 'echo "branch=${GITEE_BRANCH} env=${DEPLOY_ENV}"'
     - 'npx edgeone makers deploy -n fav-duration -e "${DEPLOY_ENV}" -t "${EDGEONE_API_TOKEN}"'
 triggers:
