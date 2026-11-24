@@ -7,13 +7,6 @@ const ROOT = process.cwd();
 const raw = readFileSync(join(ROOT, '.workflow/edgeone-preview.yml'), 'utf8');
 const pipeline = YAML.parse(raw) as Record<string, any>;
 
-/** All commands across all steps/stages, flattened. */
-function allCommands(): string[] {
-  return pipeline.stages.flatMap((stage: any) =>
-    stage.steps.flatMap((step: any) => (Array.isArray(step.commands) ? step.commands : [])),
-  );
-}
-
 describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
   it('parses as valid YAML with the required Gitee Go top-level fields', () => {
     expect(pipeline.version).toBe('1.0');
@@ -44,69 +37,71 @@ describe('Gitee Go workflow — .workflow/edgeone-preview.yml', () => {
     }
   });
 
-  it('triggers on pushes to both main and release', () => {
+  it('triggers on pushes to main only', () => {
     const branches = pipeline.triggers?.push?.branches;
     const targets = [...(branches?.precise ?? []), ...(branches?.include ?? [])];
     expect(targets).toContain('main');
-    expect(targets).toContain('release');
+    expect(targets).not.toContain('release');
   });
 
-  it('installs, tests and builds', () => {
-    const joined = allCommands().join('\n');
+  it('installs and tests in the CI step', () => {
+    const ci = pipeline.stages[0].steps.find((s: any) => s.name === 'ci');
+    expect(ci).toBeTruthy();
+    const joined = ci.commands.join('\n');
     expect(joined).toContain('npm ci');
     expect(joined).toContain('npm test');
-    expect(joined).toContain('npm run build');
+    // CI step must not build/deploy — webhook does not need artifacts.
+    expect(joined).not.toContain('npm run build');
+    expect(joined).not.toContain('edgeone');
   });
 
-  it('does not pass ./dist to deploy (that would drop cloud functions)', () => {
-    expect(allCommands().join('\n')).not.toContain('./dist');
+  it('calls the preview deploy webhook in a separate step', () => {
+    const steps = pipeline.stages[0].steps;
+    expect(steps).toHaveLength(2);
+    const deploy = steps[1];
+    expect(deploy.name).toBe('trigger_preview_deploy');
+    // Must use a real Gitee Go plugin; build@shell/shell@agent (needs a host group)
+    // are not suitable here — build@nodejs provides curl in its base image.
+    expect(deploy.step).toBe('build@nodejs');
+    const joined = deploy.commands.join('\n');
+    expect(joined).toContain('curl');
+    expect(joined).toContain('-X POST');
+    expect(joined).toContain('${EDGEONE_WEBHOOK_URL}');
+    // No npm/build dependency in the deploy step.
+    expect(joined).not.toContain('npm');
+    expect(joined).not.toContain('node_modules');
   });
 
   it('pins a Node version that actually exists in the Gitee Go catalog', () => {
-    const step = pipeline.stages[0].steps[0];
-    expect(Object.prototype.hasOwnProperty.call(step, 'nodeVersion')).toBe(true);
-    expect(step.nodeVersion).not.toBe('24.18.0');
-    expect(['24.5.0', '24.13.0', '24.22.1']).toContain(String(step.nodeVersion));
+    const ci = pipeline.stages[0].steps.find((s: any) => s.name === 'ci');
+    expect(Object.prototype.hasOwnProperty.call(ci, 'nodeVersion')).toBe(true);
+    expect(ci.nodeVersion).not.toBe('24.18.0');
+    expect(['24.5.0', '24.13.0', '24.22.1']).toContain(String(ci.nodeVersion));
   });
 
   it('sets an npm cache path Gitee Go recognises (default /.npm is ignored)', () => {
-    const commands = allCommands();
-    expect(commands).toContainEqual(expect.stringContaining('npm config set cache'));
-    const cacheCommand = commands.find((c) => c.includes('npm config set cache')) as string;
+    const ci = pipeline.stages[0].steps.find((s: any) => s.name === 'ci');
+    const cacheCommand = (ci.commands as string[]).find((c) => c.includes('npm config set cache'));
+    expect(cacheCommand).toBeTruthy();
     expect(cacheCommand).toMatch(/~\/\.npm|\/root\/workspace\/\.npm|workspace\//);
     expect(cacheCommand).not.toContain('/.npm"');
   });
 
-  it('declares the token via ref_variable (Gitee Go variable injection)', () => {
-    expect(pipeline.ref_variable).toContain('EDGEONE_API_TOKEN');
+  it('declares the webhook URL via ref_variable (Gitee Go variable injection)', () => {
+    expect(pipeline.ref_variable).toContain('EDGEONE_WEBHOOK_URL');
   });
 
-  it('references the token indirectly and never embeds a literal secret', () => {
-    expect(raw).toContain('${EDGEONE_API_TOKEN}');
-    expect(raw).not.toMatch(/EDGEONE_API_TOKEN\s*=\s*[^\s$'"]{12,}/);
+  it('never embeds a literal webhook token or echoes the secret', () => {
+    expect(raw).toContain('${EDGEONE_WEBHOOK_URL}');
+    expect(raw).not.toMatch(/pages-api\.cloud\.tencent\.com\/v1\/webhook\/[A-Za-z0-9]/);
+    expect(raw).not.toMatch(/EDGEONE_WEBHOOK_URL\s*=\s*[^\s$'"]{12,}/);
+    expect(raw).not.toMatch(/echo[^\n]*\$\{?EDGEONE_WEBHOOK_URL/);
     expect(raw).not.toMatch(/[A-Za-z0-9_-]{32,}/);
   });
 
-  it('selects deploy env strictly: main -> preview, release -> production, others skipped', () => {
-    const commands = allCommands();
-    const joined = commands.join('\n');
-    expect(joined).toContain('${GITEE_BRANCH}');
-    expect(joined).toContain('preview');
-    expect(joined).toContain('production');
-
-    // Strict dispatch: explicit main/release arms plus a catch-all skip.
-    const caseCmd = commands.find((c) => c.includes('case'));
-    expect(caseCmd, 'branch dispatch must use a strict case statement').toBeTruthy();
-    expect(caseCmd).toMatch(/main\)/);
-    expect(caseCmd).toMatch(/release\)/);
-    expect(caseCmd).toMatch(/\*\)/);
-    expect(caseCmd).toMatch(/exit\s+0/);
-
-    // No loose fallback that would deploy production for any other branch.
-    expect(joined).not.toContain('else DEPLOY_ENV=production');
-
-    const deploys = commands.filter((c) => c.includes('edgeone makers deploy'));
-    expect(deploys).toHaveLength(1);
-    expect(deploys[0]).toContain('${DEPLOY_ENV}');
+  it('no longer uses the CLI token or direct-upload deploy', () => {
+    expect(pipeline.ref_variable).not.toContain('EDGEONE_API_TOKEN');
+    expect(raw).not.toContain('edgeone makers deploy');
+    expect(raw).not.toContain('EDGEONE_API_TOKEN');
   });
 });

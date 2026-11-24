@@ -292,9 +292,9 @@ npm install -g edgeone@latest        # 必须 ≥ 1.7.0，先 edgeone -v 验证
 edgeone whoami --json                # true=已登录 / false=未登录 / null=验证失败
 ```
 
-- **本地预览**：`edgeone makers dev` → `http://127.0.0.1:8088/`。⚠️ **实测 CLI 1.7.2 在非交互环境即使 `--skip-env-sync` 也强制要求认证**，故本轮改用两种等价验证替代：
-  1. `edgeone makers build`（无需登录）生成 `.edgeone/cloud-functions/api-node/index.mjs`，直接 `node` 运行后对真实 B 站接口做端到端冒烟；
-  2. `npm run preview` 对静态产物做 HTTP 冒烟（HTML/JS/CSS 均 200）。
+- **本地预览**：`edgeone makers dev` → `http://127.0.0.1:8088/`（需登录）。非交互环境用以下等价验证：
+  1. `edgeone makers build` 生成 `.edgeone/cloud-functions/api-node/index.mjs`，运行后对真实 B 站接口做端到端冒烟；
+  2. `npm run preview` 对静态产物做 HTTP 冒烟。
 - **部署**：`edgeone makers deploy --json`（已登录）或 `edgeone makers deploy --anonymous --json`（免登录，60 分钟有效 + 认领链接）。本轮实际用用户提供的 API Token（`EDGEONE_PAGES_API_TOKEN` + `EDGEONE_PAGES_API_REGION=china`）执行 `edgeone makers deploy -n fav-duration --json`。
 - **URL 铁律**：输出必须包含完整 `?eo_token=…&eo_time=…`，**任何位置都不得截断**；放在回复顶部并 pin 到预览面板。
 - **线上冒烟**：
@@ -419,9 +419,19 @@ Makers request path: https://fav-duration-vaal97es.edgeone.cool/api/summary?medi
 
 **验证**：`npm test` 250/250 全绿、`tsc --noEmit`、`npm run build`、`edgeone makers build` 均通过；重新生成本地产物对真实 B 站回归 `29 / 02:04:07`、folders 200；重新部署 `deploymentId=dpj8uzvjthgf`。
 
-**线上验证（用户确认）**：重新部署 `deploymentId=dpj8uzvjthgf` 后，浏览器端**已成功拉取到 mid 对应的收藏夹**，故障消除。这也反证了根因判断：初始化页被拦后降级为本地生成的匿名设备指纹，`api.bilibili.com` 仍可正常访问，B 站并未强校验 `buvid3` 的服务端签发有效性。
+**线上验证**：重新部署 `deploymentId=dpj8uzvjthgf` 后，浏览器端成功拉取收藏夹，故障消除。初始化页被拦时降级为本地生成的匿名设备指纹后，`api.bilibili.com` 仍可正常访问。
 
-> 备注：曾评估再加一层 `x/frontend/finger/spi`（服务端签发 buvid3/buvid4）作为次级回源，但该接口实测可用、而线上已验证本地生成指纹足够，故按 YAGNI 撤销，保持仓库代码与已验证的部署版本完全一致。
+---
+
+## 11.5 CI/CD 部署策略
+
+- **生产环境**：EdgeOne Makers 关联 Gitee 仓库，由 `release` 分支自动部署。
+- **预览环境**：EdgeOne 原生预览自动部署关闭；由部署钩子（Webhook，指定 `main` 分支）触发。
+- **Gitee 流水线**：仅 `main` 分支触发，包含两个独立 step：
+  1. `ci`（`build@nodejs`，Node `24.22.1`）：`npm config set cache ~/.npm`、`npm ci`、`npm test`。
+  2. `trigger_preview_deploy`（`build@nodejs`）：`curl -fsS -X POST "${EDGEONE_WEBHOOK_URL}"`。独立于 CI，不依赖 npm 依赖或构建产物。
+- **凭据**：Webhook 完整 URL 存于 Gitee Go 密文通用变量 `EDGEONE_WEBHOOK_URL`，经 `ref_variable` 注入；流水线仅引用变量，不回显 URL。
+- **环境归属**：部署钩子不指定环境，未分配环境的分支归入预览环境。
 
 ---
 
@@ -445,6 +455,8 @@ Makers request path: https://fav-duration-vaal97es.edgeone.cool/api/summary?medi
 | 8.5 | ✅ 完成 | 线上 bootstrap 502 故障修复（§11）：`npm test` 250/250、`tsc --noEmit`、`npm run build`、`makers build` 通过；本地真实 B 站回归 `02:04:07`；重新部署 `deploymentId=dpj8uzvjthgf`，**浏览器端已确认可拉取收藏夹** | `8ad61b5` |
 | 9 | ✅ 完成 | README 一键部署按钮（**Gitee** + 中国站控制台，含手动导入兜底）；`edgeone.json` 补 `installCommand`/`nodeVersion`/`cloudFunctions.maxDuration=120`（修平台默认 30s 超时）；新增 12 项契约测试。`npm test` 262/262、`edgeone validate` 无警告、build/`makers build` 通过；重新部署 `deploymentId=dpgr9kiy47r6` | `d3fce17` |
 | 10 | ✅ 完成 | 真实仓库地址 `https://gitee.com/krwu/bfav-duration.git` 替换占位符；补充 MIT `LICENSE` + `package.json license`；**重写全部提交**为当前 git 配置身份、默认分支改 `main`；`npm test` 265/265、`edgeone validate` 无警告、build 通过 | `42fa92e` |
+| 11 | ✅ 完成 | Gitee Go 流水线：Gitee Go 语法重写、Node 版本 `24.22.1`、npm 缓存、`ref_variable` 注入 token、按分支切换环境（main→preview / release→production / 其它跳过）。`npm test` 368/368、`tsc --noEmit`、`npm run build`、`edgeone validate` 通过 | `8c145ec` |
+| 11.5 | ✅ 完成 | CI/CD 部署策略落地（见 §11.5：release 自动部署生产、main webhook 部署预览）。`npm test` 368/368、tsc/build/validate 通过 | — |
 
 > 注：Phase 10 用 `git filter-branch` 重写了全部历史提交的 author/committer（统一为当前配置
 > `krwu <12476+krwu@user.noreply.gitee.com>`），旧对象已 `gc --prune=now` 清理。上表 hash 均为重写后的新值。
