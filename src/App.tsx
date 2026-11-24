@@ -111,7 +111,7 @@ export default function App() {
       <header className="app-header">
         <span className="logo">⏱</span>
         <h1>B 站收藏夹时长</h1>
-        <p>统计指定收藏夹内所有视频的总时长</p>
+        <p>统计指定<strong>公开</strong>收藏夹内视频的<strong>总时长</strong></p>
       </header>
 
       <main>
@@ -125,7 +125,7 @@ export default function App() {
                 className={isMid ? 'active' : ''}
                 onClick={() => changeMode('mid')}
               >
-                按 mid
+                按用户
               </button>
               <button
                 type="button"
@@ -134,7 +134,7 @@ export default function App() {
                 className={!isMid ? 'active' : ''}
                 onClick={() => changeMode('favId')}
               >
-                按收藏夹 id
+                按收藏夹
               </button>
             </div>
 
@@ -146,8 +146,8 @@ export default function App() {
                 autoComplete="off"
                 placeholder={
                   isMid
-                    ? '数字 mid 或 space.bilibili.com/1933424790'
-                    : '数字收藏夹 id 或收藏夹链接'
+                    ? '可填入用户个人空间链接或用户 UID'
+                    : '可填入收藏夹链接或收藏夹 ID'
                 }
                 value={inputValue}
                 onChange={(event) =>
@@ -161,8 +161,8 @@ export default function App() {
               {fieldError && <p className="field-error">{fieldError}</p>}
               <p className="hint">
                 {isMid
-                  ? '支持粘贴用户个人空间链接；匿名只能读取公开收藏夹。输入会被记住，下次自动填充。'
-                  : '支持粘贴 space 收藏夹链接或 medialist 链接；填数字 id 也可以。'}
+                  ? '可填入用户个人空间链接或用户 UID。输入会被记住，下次自动填充。'
+                  : '可填入收藏夹链接或收藏夹 ID。'}
               </p>
               <button className="primary" type="submit">
                 {isMid ? '查询收藏夹' : '下一步'}
@@ -291,7 +291,16 @@ export default function App() {
         )}
       </main>
 
-      <footer className="app-footer">数据来自 B 站公开接口 · 匿名只读</footer>
+      <footer className="app-footer">
+        <span>数据来自 B 站公开接口 · 匿名只读</span>
+        <span>
+          本工具由{' '}
+          <a href="https://xxmfans.cn/home" target="_blank" rel="noopener noreferrer">
+            咻咻满 reaction 数据站
+          </a>{' '}
+          免费提供
+        </span>
+      </footer>
     </div>
   );
 }
