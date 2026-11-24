@@ -64,7 +64,7 @@ describe('Git-based one-click deploy configuration', () => {
   it('edgeone.json declares install command and a pinned Node build version', () => {
     const cfg = readJson('edgeone.json');
     expect(cfg.installCommand).toBe('npm install');
-    expect(cfg.nodeVersion).toBe('20.18.0');
+    expect(cfg.nodeVersion).toBe('24.18.0');
   });
 
   it('cloud function maxDuration covers the orchestrator deadline', async () => {
@@ -100,7 +100,7 @@ describe('Phase 5 — Cloud Function file-structure contract', () => {
   });
 
   it('cloud functions are Node Cloud Functions, not Edge Functions', () => {
-    // Response.json() is available in Node v20 Cloud Functions but NOT in the
+    // Response.json() is available in Node.js Cloud Functions but NOT in the
     // V8 Edge runtime; asserting its use guards against an accidental migration.
     expect(read('server/handlers.js')).toContain('Response.json');
   });

@@ -43,12 +43,12 @@
 ```
 浏览器(移动优先 SPA) ──同源 fetch──► EdgeOne Makers
    /                ├── 静态: dist/index.html + assets
-   /api/folders     └── Cloud Function (Node v20)
+   /api/folders     └── Cloud Function (Node.js 24)
    /api/summary         └─► 回源 space.bilibili.com (取 Set-Cookie)
                             └─► api.bilibili.com (带 Ubuntu Chrome 指纹 + Cookie)
 ```
 
-**选型理由**：纯 SPA 无需 SSR，Vite 构建到 `dist` 无需平台适配器；后端用 Cloud Functions（Node v20、完整 npm、全局 `fetch`、`Response.json()` 可用、120s 墙钟），而非 Edge Functions（V8、CPU 200ms、**禁用 `Response.json()`**、无 Node 内置）。前后端同源，无需 CORS。**不配 `rewrites`**：本应用无客户端路由，catch-all rewrite 反而有遮蔽 `/api/*` 的风险。
+**选型理由**：纯 SPA 无需 SSR，Vite 构建到 `dist` 无需平台适配器；后端用 Cloud Functions（Node.js 24、完整 npm、全局 `fetch`、`Response.json()` 可用、120s 墙钟），而非 Edge Functions（V8、CPU 200ms、**禁用 `Response.json()`**、无 Node 内置）。前后端同源，无需 CORS。**不配 `rewrites`**：本应用无客户端路由，catch-all rewrite 反而有遮蔽 `/api/*` 的风险。
 
 ### 1.1 目录结构
 
@@ -358,7 +358,7 @@ edgeone whoami --json                # true=已登录 / false=未登录 / null=�
 |---|---|---|
 | 云函数跨目录 import 未被独立打包 | `/api/*` 404/HTML | R1：dev + 部署双重验证；`scripts/sync-server.mjs` 兜底 |
 | 函数文件无 `.js` 扩展名 | 静默回退 `index.html` | `tests/config.test.ts` 结构契约断言 |
-| 误用 Edge Functions | `Response.json()` 不可用、200ms CPU | 明确用 Cloud Functions(Node v20)，代码注释锁定 |
+| 误用 Edge Functions | `Response.json()` 不可用、200ms CPU | 明确用 Cloud Functions(Node.js 24)，代码注释锁定 |
 | 120s 墙钟超时 | 大夹统计中断 | `DEADLINE_MS=105s` + `partial:true` + warning |
 | B 站风控 `-352` / HTTP 412 | 采集中断 | 并发 5 + 80~200ms 抖动 + 2 次指数退避 + 友好提示 |
 | `page` vs `pages` 字段名 | 多 P 漏判 | 兼容 `page ?? pages ?? 1`，fixtures 断言真实字段 |

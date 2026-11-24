@@ -72,7 +72,7 @@ docs: usage, TDD commands and deployment notes
 
 - 前端：Vite SPA（React + TS），构建输出 `dist`，`edgeone.json` 不配 `rewrites`（避免遮蔽 `/api/*`）。
 - 后端：`cloud-functions/api/*.js`，**必须带 `.js` 扩展名**，导出 `onRequestGet`；
-  Node.js v20 运行时，可用 `Response.json()`、全局 `fetch`。
+  Node.js 24 运行时，可用 `Response.json()`、全局 `fetch`。
 - **不要**用 Edge Functions（V8、无 Node 内置、禁用 `Response.json()`、CPU 200ms）。
 - 无数据库；本应用不需要 Blob/KV，因此 `edgeone makers dev` 无需登录。
 - 云函数墙钟上限 120s，编排必须带 deadline 保护。

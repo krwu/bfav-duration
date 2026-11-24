@@ -1,7 +1,7 @@
 import { handleFolders } from '../../server/handlers.js';
 
 /**
- * EdgeOne Makers Cloud Function (Node.js v20) — GET /api/folders.
+ * EdgeOne Makers Cloud Function (Node.js 24) — GET /api/folders.
  *
  * `ctx.deps` is an optional offline test seam; the platform never sets it,
  * in which case the real B站 client is constructed by the handler.

@@ -7,7 +7,7 @@ export { parsePositiveId, parseAllParts };
 
 /** @param {unknown} body @param {number} [status] */
 export function jsonResponse(body, status = 200) {
-  // Response.json() is available in the Node.js v20 Cloud Functions runtime.
+  // Response.json() is available in the Node.js Cloud Functions runtime.
   return Response.json(body, {
     status,
     headers: {
