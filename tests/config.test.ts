@@ -100,7 +100,60 @@ describe('Git-based one-click deploy configuration', () => {
     expect(source).toContain('timeoutMs: 8000');
   });
 
-  it('edgeone.json keeps the top-level cloud function maxDuration', () => {
+  it('cloudflare/index.js exports fetch(request, env, …), routes the short APIs and never serves /api/* from assets', () => {
+    const source = read('cloudflare/index.js');
+    expect(source).toContain('export default');
+    expect(source).toContain('async fetch(request, env');
+    for (const route of ['/api/ticket', '/api/folders', '/api/media-page', '/api/part-duration']) {
+      expect(source).toContain(`path === '${route}'`);
+    }
+    expect(source).not.toContain('/api/summary');
+    expect(source).toContain('env.ASSETS.fetch');
+    expect(source).toContain('localSessionOnly: true');
+  });
+
+  it('wrangler.jsonc serves dist as an SPA and runs the Worker first for /api/*', () => {
+    const cfg = readJson('wrangler.jsonc');
+    expect(cfg.name).toBe('fav-duration');
+    expect(cfg.main).toBe('./cloudflare/index.js');
+    expect(cfg.compatibility_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(cfg.compatibility_flags).toBeUndefined();
+    const assets = cfg.assets as {
+      directory?: string;
+      binding?: string;
+      not_found_handling?: string;
+      run_worker_first?: string[];
+    };
+    expect(assets.directory).toBe('./dist');
+    expect(assets.binding).toBe('ASSETS');
+    expect(assets.not_found_handling).toBe('single-page-application');
+    expect(assets.run_worker_first).toContain('/api/*');
+  });
+
+  it('keeps the project a plain npm project: no platform-specific dependencies', () => {
+    const pkg = readJson('package.json') as Record<string, Record<string, string> | undefined>;
+    const names = [...Object.keys(pkg.dependencies ?? {}), ...Object.keys(pkg.devDependencies ?? {})];
+    for (const forbidden of ['wrangler', 'edgeone', 'esa-cli', '@cloudflare/workers-types']) {
+      expect(names).not.toContain(forbidden);
+    }
+  });
+
+  it('shared/ and server/ stay runtime-neutral (no node:* imports, no require)', () => {
+    for (const dir of ['shared', 'server']) {
+      for (const name of readdirSync(join(ROOT, dir))) {
+        const source = read(`${dir}/${name}`);
+        expect(source, `${dir}/${name}`).not.toMatch(/from\s+['"]node:/);
+        expect(source, `${dir}/${name}`).not.toMatch(/require\(/);
+      }
+    }
+  });
+
+  it('tsconfig type-checks the Cloudflare entry and .gitignore skips .wrangler/', () => {
+    expect((readJson('tsconfig.json').include as string[]).includes('cloudflare')).toBe(true);
+    expect(read('.gitignore')).toContain('.wrangler/');
+  });
+
+  it('cloud function maxDuration is unchanged', () => {
     const cfg = readJson('edgeone.json');
     // `cloudFunctions.nodejs.maxDuration` is deprecated by CLI 1.7.2;
     // the top-level field is the current form.
