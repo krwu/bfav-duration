@@ -125,8 +125,8 @@ describe('Phase 5 — Cloud Function file-structure contract', () => {
     expect(existsSync(join(ROOT, 'server/summary-service.js'))).toBe(false);
   });
 
-  it('folders.js, media-page.js and part-duration.js export onRequestGet', () => {
-    for (const name of ['folders.js', 'media-page.js', 'part-duration.js']) {
+  it('folders.js, media-page.js, part-duration.js and ticket.js export onRequestGet', () => {
+    for (const name of ['folders.js', 'media-page.js', 'part-duration.js', 'ticket.js']) {
       const source = read(`cloud-functions/api/${name}`);
       expect(source).toContain('export async function onRequestGet');
       expect(source).toContain('handle');

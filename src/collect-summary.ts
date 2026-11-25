@@ -14,12 +14,16 @@ export const COLLECT_LIMITS: {
   concurrency: number;
   jitterMinMs: number;
   jitterMaxMs: number;
+  pageGapMinMs: number;
+  pageGapMaxMs: number;
 } = Object.freeze({
   maxPages: 60,
   maxMedias: 2000,
-  concurrency: 5,
-  jitterMinMs: 80,
-  jitterMaxMs: 200,
+  concurrency: 3,
+  jitterMinMs: 150,
+  jitterMaxMs: 300,
+  pageGapMinMs: 100,
+  pageGapMaxMs: 200,
 });
 
 export interface CollectProgress {
@@ -63,6 +67,7 @@ export async function collectSummary(
   let folderTitle = '';
 
   for (let pn = 1; pn <= config.maxPages; pn += 1) {
+    if (pn > 1) await sleep(config.pageGapMinMs + rng() * (config.pageGapMaxMs - config.pageGapMinMs));
     const page = await getMediaPage({ mediaId, pn, mid, session }, fetchImpl);
     session = page.session ?? session;
     pages.push({ info: page.info, medias: page.medias });

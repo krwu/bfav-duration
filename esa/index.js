@@ -2,6 +2,7 @@ import {
   handleFolders,
   handleMediaPage,
   handlePartDuration,
+  handleTicket,
   jsonResponse,
 } from '../server/handlers.js';
 
@@ -15,9 +16,11 @@ const ESA_DEPS = Object.freeze({
 /**
  * Node.js 24 ESA Functions & Pages entry (ESM).
  * @param {Request} request
+ * @param {Record<string, unknown>} [env]
+ * @param {object} [deps] optional offline test seam merged over ESA_DEPS
  * @returns {Promise<Response>}
  */
-export async function handleEsaRequest(request) {
+export async function handleEsaRequest(request, env, deps) {
   if (request.method !== 'GET') {
     return jsonResponse(
       { ok: false, error: { stage: 'input', code: 'method', message: '只支持 GET' } },
@@ -25,10 +28,12 @@ export async function handleEsaRequest(request) {
     );
   }
 
+  const effective = { ...ESA_DEPS, ...deps, env };
   const path = new URL(request.url).pathname.replace(/\/+$/u, '') || '/';
-  if (path === '/api/folders') return handleFolders(request, ESA_DEPS);
-  if (path === '/api/media-page') return handleMediaPage(request, ESA_DEPS);
-  if (path === '/api/part-duration') return handlePartDuration(request, ESA_DEPS);
+  if (path === '/api/ticket') return handleTicket(request, effective);
+  if (path === '/api/folders') return handleFolders(request, effective);
+  if (path === '/api/media-page') return handleMediaPage(request, effective);
+  if (path === '/api/part-duration') return handlePartDuration(request, effective);
 
   return jsonResponse(
     { ok: false, error: { stage: 'input', code: 'not-found', message: '未找到接口' } },
@@ -40,9 +45,9 @@ export default {
   /**
    * @param {Request} request
    * @param {unknown} [_context]
-   * @param {unknown} [_env]
+   * @param {Record<string, unknown>} [env]
    */
-  async fetch(request, _context, _env) {
-    return handleEsaRequest(request);
+  async fetch(request, _context, env) {
+    return handleEsaRequest(request, env);
   },
 };

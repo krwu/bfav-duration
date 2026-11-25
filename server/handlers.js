@@ -2,29 +2,46 @@ import { createBiliClient, BiliApiError } from './bili-client.js';
 import { parsePositiveId, parseBvid } from '../shared/validate.js';
 import { buildCookie } from '../shared/fingerprint.js';
 import { encodeSession, decodeSession, SESSION_HEADER } from '../shared/session.js';
+import {
+  TICKET_COOKIE_NAME,
+  createTicketPayload,
+  extractClientIp,
+  parseCookieHeader,
+  randomId,
+  resolveSecret,
+  serializeTicketCookie,
+  signTicket,
+  verifyTicket,
+} from './ticket.js';
+import { defaultRateLimiter } from './rate-limit.js';
 
 // Re-exported so existing callers/tests keep the same import surface.
 export { parsePositiveId, parseBvid, SESSION_HEADER };
 
-/** @param {unknown} body @param {number} [status] */
-export function jsonResponse(body, status = 200) {
-  // Response.json() is available in the Node.js Cloud Functions runtime.
+/**
+ * @param {unknown} body
+ * @param {number} [status]
+ * @param {Record<string, string>} [extraHeaders]
+ */
+export function jsonResponse(body, status = 200, extraHeaders = {}) {
+  // Response.json() is available in the Node.js Cloud Functions and Workers runtimes.
   return Response.json(body, {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      ...extraHeaders,
     },
   });
 }
 
 /** @param {number} status @param {string} stage @param {string} message */
-function errorResponse(status, stage, message, code = 'invalid-input') {
-  return jsonResponse({ ok: false, error: { stage, code, message } }, status);
+function errorResponse(status, stage, message, code = 'invalid-input', headers = {}) {
+  return jsonResponse({ ok: false, error: { stage, code, message } }, status, headers);
 }
 
-/** @param {unknown} error */
-function upstreamResponse(error) {
+/** @param {unknown} error @param {Record<string, string>} [headers] */
+function upstreamResponse(error, headers = {}) {
   if (error instanceof BiliApiError) {
     // No cookies/credentials are logged — only the safe diagnostic fields.
     console.error(
@@ -37,12 +54,14 @@ function upstreamResponse(error) {
         error: { stage: error.stage, code: error.code, message: error.message },
       },
       502,
+      headers,
     );
   }
   console.error('[fav-duration] internal error', String(error));
   return jsonResponse(
     { ok: false, error: { stage: 'internal', code: 'internal', message: '服务端内部错误' } },
     500,
+    headers,
   );
 }
 
@@ -83,6 +102,99 @@ function withSession(body, cookie) {
   return { ...body, session: encodeSession(cookie) };
 }
 
+const nowOf = (deps) => (deps.now ?? (() => Date.now()))();
+const limiterOf = (deps) => deps.rateLimiter ?? defaultRateLimiter;
+const isSecure = (request) => new URL(request.url).protocol === 'https:';
+
+const AUTH_MESSAGES = {
+  missing: '缺少访问凭据，请刷新页面后重试',
+  malformed: '访问凭据无效，请刷新页面后重试',
+  invalid: '访问凭据无效，请刷新页面后重试',
+  expired: '访问凭据已过期，请刷新页面后重试',
+};
+
+/**
+ * Verify the visit ticket cookie. Returns `{response}` to short-circuit with a
+ * 403, or the verified context.
+ *
+ * @param {Request} request
+ * @param {object} deps
+ */
+async function authenticate(request, deps) {
+  const now = nowOf(deps);
+  const secret = resolveSecret(deps.env);
+  const token = parseCookieHeader(request.headers.get('cookie'), TICKET_COOKIE_NAME);
+  const verified = await verifyTicket(token, secret, now);
+  if (!verified.ok) {
+    const code = verified.reason === 'missing' ? 'missing-ticket'
+      : verified.reason === 'expired' ? 'expired-ticket' : 'invalid-ticket';
+    return { response: errorResponse(403, 'auth', AUTH_MESSAGES[verified.reason], code) };
+  }
+  return { payload: verified.payload, now, secret, clientIp: extractClientIp(request) };
+}
+
+/** @param {{status: number, stage: string, code: string, message: string, retryAfterSec: number}} decision */
+function limitResponse(decision) {
+  const headers = decision.retryAfterSec > 0 ? { 'retry-after': String(decision.retryAfterSec) } : {};
+  const body = {
+    ok: false,
+    error: {
+      stage: decision.stage,
+      code: decision.code,
+      message: decision.message,
+      ...(decision.retryAfterSec > 0 ? { retryAfter: decision.retryAfterSec } : {}),
+    },
+  };
+  return jsonResponse(body, decision.status, headers);
+}
+
+/** `set-cookie` header for a changed ticket, otherwise nothing. */
+async function ticketHeaders(request, auth, decision) {
+  if (!decision.changed) return {};
+  const token = await signTicket(decision.payload, auth.secret);
+  return { 'set-cookie': serializeTicketCookie(token, { secure: isSecure(request) }) };
+}
+
+/**
+ * GET /api/ticket — issue (or reuse) the visit ticket cookie.
+ * Reusing keeps the used quota, so a page refresh never resets the rate limit.
+ *
+ * @param {Request} request
+ * @param {object} [deps]
+ */
+export async function handleTicket(request, deps = {}) {
+  const now = nowOf(deps);
+  const secret = resolveSecret(deps.env);
+  const limiter = limiterOf(deps);
+  const token = parseCookieHeader(request.headers.get('cookie'), TICKET_COOKIE_NAME);
+  const verified = await verifyTicket(token, secret, now);
+
+  if (verified.ok) {
+    return jsonResponse({
+      ok: true,
+      reused: true,
+      expiresAt: verified.payload.exp,
+      remainingRuns: limiter.remainingRuns(verified.payload, now),
+    });
+  }
+
+  const issue = limiter.checkAndRecordIssue(extractClientIp(request), now);
+  if (!issue.allowed) return limitResponse(issue);
+
+  const payload = createTicketPayload({ now, randomBytes: deps.randomBytes });
+  const signed = await signTicket(payload, secret);
+  return jsonResponse(
+    {
+      ok: true,
+      reused: false,
+      expiresAt: payload.exp,
+      remainingRuns: limiter.remainingRuns(payload, now),
+    },
+    200,
+    { 'set-cookie': serializeTicketCookie(signed, { secure: isSecure(request) }) },
+  );
+}
+
 /**
  * GET /api/folders?mid=<mid> — list the user's public favorite folders.
  * @param {Request} request
@@ -93,18 +205,29 @@ export async function handleFolders(request, deps = {}) {
   const mid = parsePositiveId(url.searchParams.get('mid'));
   if (mid === null) return errorResponse(400, 'input', 'mid 必须是正整数');
 
+  const auth = await authenticate(request, deps);
+  if (auth.response) return auth.response;
+  const decision = limiterOf(deps).consumeFolders({
+    payload: auth.payload,
+    clientIp: auth.clientIp,
+    now: auth.now,
+  });
+  if (!decision.allowed) return limitResponse(decision);
+  const headers = await ticketHeaders(request, auth, decision);
+
   try {
     const client = makeClient(deps);
     const cookie = await resolveCookie(request, mid, deps);
     const { count, folders } = await client.fetchFolders(mid, cookie);
-    return jsonResponse(withSession({ ok: true, mid, count, folders }, cookie));
+    return jsonResponse(withSession({ ok: true, mid, count, folders }, cookie), 200, headers);
   } catch (error) {
-    return upstreamResponse(error);
+    return upstreamResponse(error, headers);
   }
 }
 
 /**
  * GET /api/media-page?mediaId=<id>&pn=<n>&mid=<optional>
+ * `pn=1` starts (and counts) one statistic run; later pages ride on it.
  * @param {Request} request
  * @param {{client?: ReturnType<typeof createBiliClient>, localSessionOnly?: boolean}} [deps]
  */
@@ -115,6 +238,19 @@ export async function handleMediaPage(request, deps = {}) {
   const pn = parsePositiveId(url.searchParams.get('pn'));
   if (pn === null) return errorResponse(400, 'input', 'pn 必须是正整数');
   const mid = parsePositiveId(url.searchParams.get('mid'));
+
+  const auth = await authenticate(request, deps);
+  if (auth.response) return auth.response;
+  const decision = limiterOf(deps).consumeMediaPage({
+    payload: auth.payload,
+    mediaId,
+    pn,
+    clientIp: auth.clientIp,
+    now: auth.now,
+    nextRunId: randomId(deps.randomBytes),
+  });
+  if (!decision.allowed) return limitResponse(decision);
+  const headers = await ticketHeaders(request, auth, decision);
 
   try {
     const client = makeClient(deps);
@@ -132,14 +268,16 @@ export async function handleMediaPage(request, deps = {}) {
         },
         cookie,
       ),
+      200,
+      headers,
     );
   } catch (error) {
-    return upstreamResponse(error);
+    return upstreamResponse(error, headers);
   }
 }
 
 /**
- * GET /api/part-duration?bvid=<bvid>&mid=<optional>
+ * GET /api/part-duration?bvid=<bvid>&mid=<optional> — needs an active run.
  * @param {Request} request
  * @param {{client?: ReturnType<typeof createBiliClient>, localSessionOnly?: boolean}} [deps]
  */
@@ -148,6 +286,15 @@ export async function handlePartDuration(request, deps = {}) {
   const bvid = parseBvid(url.searchParams.get('bvid'));
   if (bvid === null) return errorResponse(400, 'input', 'bvid 格式不正确');
   const mid = parsePositiveId(url.searchParams.get('mid'));
+
+  const auth = await authenticate(request, deps);
+  if (auth.response) return auth.response;
+  const decision = limiterOf(deps).consumePartDuration({
+    payload: auth.payload,
+    clientIp: auth.clientIp,
+    now: auth.now,
+  });
+  if (!decision.allowed) return limitResponse(decision);
 
   try {
     const client = makeClient(deps);

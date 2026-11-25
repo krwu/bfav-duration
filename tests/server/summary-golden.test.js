@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createBiliClient } from '../../server/bili-client.js';
-import { handleMediaPage, handlePartDuration } from '../../server/handlers.js';
+import { handleMediaPage, handlePartDuration, handleTicket } from '../../server/handlers.js';
+import { createRateLimiter } from '../../server/rate-limit.js';
+import { resolveSecret, verifyTicket } from '../../server/ticket.js';
+import { NOW, fixedBytes } from './helpers.js';
 import { collectSummary } from '../../src/collect-summary';
 
 /**
@@ -48,17 +51,28 @@ function goldenEnvironment(overrides = {}) {
   const handlerDeps = {
     client,
     localSessionOnly: true,
-    now: () => 1700000000000,
+    now: () => NOW,
     rng: () => 0.5,
+    rateLimiter: createRateLimiter(),
+    randomBytes: fixedBytes,
   };
+  // A tiny cookie jar: the browser stores Set-Cookie and replays it.
+  const jar = { cookie: '' };
   const apiFetch = async (url, init = {}) => {
-    const req = new Request(`https://example.com${url}`, { headers: init.headers });
+    const headers = { ...init.headers };
+    if (jar.cookie) headers.cookie = jar.cookie;
+    const req = new Request(`https://example.com${url}`, { headers });
     const { pathname } = new URL(req.url);
-    if (pathname === '/api/media-page') return handleMediaPage(req, handlerDeps);
-    if (pathname === '/api/part-duration') return handlePartDuration(req, handlerDeps);
-    throw new Error(`unexpected api call: ${url}`);
+    let res;
+    if (pathname === '/api/ticket') res = await handleTicket(req, handlerDeps);
+    else if (pathname === '/api/media-page') res = await handleMediaPage(req, handlerDeps);
+    else if (pathname === '/api/part-duration') res = await handlePartDuration(req, handlerDeps);
+    else throw new Error(`unexpected api call: ${url}`);
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) jar.cookie = setCookie.split(';')[0];
+    return res;
   };
-  return { calls, apiFetch };
+  return { calls, apiFetch, jar };
 }
 
 const run = (apiFetch, input) =>
@@ -116,5 +130,31 @@ describe('golden case — docs 收藏夹「示例UP主」(29 videos, all single-
     expect(result.items[0]).toMatchObject({ source: 'pagelist', seconds: 100, partCount: 3 });
     expect(pagelistCalls(calls)).toHaveLength(1);
     expect(new URL(pagelistCalls(calls)[0].url).searchParams.get('bvid')).toBe('BV1TG411W7yx');
+  });
+});
+
+describe('golden case — rate limiting on the production pipeline', () => {
+  it('a whole statistic (pages + part lookups) uses exactly one run', async () => {
+    const body = clone(mediaSample);
+    body.data.medias[0].page = 3;
+    body.data.medias[1].page = 2;
+    const { apiFetch, jar } = goldenEnvironment({ body });
+    await run(apiFetch, { mediaId: 900000001, allParts: false, mid: 100000001 });
+
+    const token = jar.cookie.split('=').slice(1).join('=');
+    const { payload } = await verifyTicket(token, resolveSecret(), NOW);
+    expect(payload.runs).toEqual([NOW]);
+    expect(payload.runMedia).toBe(900000001);
+  });
+
+  it('the 6th statistic within 10 minutes is refused with a friendly message', async () => {
+    const { calls, apiFetch } = goldenEnvironment();
+    for (let i = 0; i < 5; i += 1) {
+      const result = await run(apiFetch, { mediaId: 900000001 + i, allParts: true });
+      expect(result.videoCount).toBe(29);
+    }
+    const before = resourceCalls(calls).length;
+    await expect(run(apiFetch, { mediaId: 900000099, allParts: true })).rejects.toThrow('统计过于频繁');
+    expect(resourceCalls(calls)).toHaveLength(before);
   });
 });

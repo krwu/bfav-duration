@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { collectSummary, COLLECT_LIMITS } from '../../src/collect-summary';
 import { SESSION_HEADER } from '../../shared/session.js';
+import { DEFAULT_RATE_LIMIT_POLICY } from '../../server/rate-limit.js';
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -30,7 +31,15 @@ describe('COLLECT_LIMITS', () => {
   it('caps pagination and part-lookup concurrency', () => {
     expect(COLLECT_LIMITS.maxPages).toBe(60);
     expect(COLLECT_LIMITS.maxMedias).toBe(2000);
-    expect(COLLECT_LIMITS.concurrency).toBe(5);
+    expect(COLLECT_LIMITS.concurrency).toBe(3);
+    expect(COLLECT_LIMITS.jitterMinMs).toBe(150);
+    expect(COLLECT_LIMITS.jitterMaxMs).toBe(300);
+    expect(COLLECT_LIMITS.pageGapMinMs).toBe(100);
+    expect(COLLECT_LIMITS.pageGapMaxMs).toBe(200);
+  });
+
+  it('never exceeds the per-run caps enforced by the server', () => {
+    expect(COLLECT_LIMITS.maxPages).toBeLessThanOrEqual(DEFAULT_RATE_LIMIT_POLICY.maxPagesPerRun);
   });
 });
 
@@ -69,6 +78,22 @@ describe('collectSummary', () => {
     expect((fetchImpl.mock.calls[0]?.[1] as RequestInit | undefined)?.headers).toMatchObject({
       [SESSION_HEADER]: 'seed',
     });
+  });
+
+  it('pauses briefly between pages but not before the first one', async () => {
+    const sleep = vi.fn(async (_ms: number) => {});
+    const fetchImpl = vi.fn(async (url: string) => {
+      const pn = new URL(url, 'https://example.com').searchParams.get('pn');
+      return jsonResponse(
+        pageBody({ pn: Number(pn), hasMore: pn !== '3', medias: [{ id: Number(pn), bvid: 'BV1TG411W7yx', page: 1, duration: 5 }] }),
+      );
+    });
+    await collectSummary(
+      { mediaId: 1, allParts: true },
+      { fetchImpl: fetchImpl as unknown as typeof fetch, sleep, rng: () => 0 },
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls.map((call) => call[0])).toEqual([100, 100]);
   });
 
   it('does not call pagelist when allParts is on', async () => {
