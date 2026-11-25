@@ -1,0 +1,62 @@
+import {
+  handleFolders,
+  handleMediaPage,
+  handlePartDuration,
+  handleTicket,
+  jsonResponse,
+} from '../server/handlers.js';
+
+/**
+ * Cloudflare Workers policy: skip the space.bilibili.com bootstrap from global
+ * edge IPs (they are routinely challenged), allow one retry for cross-region
+ * blips, and keep every request to a single upstream hop so it stays far below
+ * the Free plan's 50 subrequests / 10ms CPU limits.
+ */
+export const CF_DEPS = Object.freeze({
+  localSessionOnly: true,
+  retries: 1,
+  timeoutMs: 15000,
+});
+
+const apiError = (status, code, message) =>
+  jsonResponse({ ok: false, error: { stage: 'input', code, message } }, status);
+
+/**
+ * Cloudflare Workers router (Web Standard ESM, `workerd`).
+ *
+ * `/api/*` never falls through to static assets: an unknown API path must be a
+ * JSON 404, not the SPA's index.html.
+ *
+ * @param {Request} request
+ * @param {{ASSETS?: {fetch: (request: Request) => Promise<Response>}, RATE_LIMIT_SECRET?: string}} [env]
+ * @param {object} [deps] optional offline test seam merged over CF_DEPS
+ * @returns {Promise<Response>}
+ */
+export async function handleCloudflareRequest(request, env, deps) {
+  const path = new URL(request.url).pathname.replace(/\/+$/u, '') || '/';
+  const isApi = path === '/api' || path.startsWith('/api/');
+
+  if (!isApi) {
+    if (env?.ASSETS && typeof env.ASSETS.fetch === 'function') return env.ASSETS.fetch(request);
+    return apiError(404, 'not-found', '未找到资源');
+  }
+  if (request.method !== 'GET') return apiError(405, 'method', '只支持 GET');
+
+  const effective = { ...CF_DEPS, ...deps, env };
+  if (path === '/api/ticket') return handleTicket(request, effective);
+  if (path === '/api/folders') return handleFolders(request, effective);
+  if (path === '/api/media-page') return handleMediaPage(request, effective);
+  if (path === '/api/part-duration') return handlePartDuration(request, effective);
+  return apiError(404, 'not-found', '未找到接口');
+}
+
+export default {
+  /**
+   * @param {Request} request
+   * @param {Record<string, unknown>} [env]
+   * @param {unknown} [_ctx]
+   */
+  async fetch(request, env, _ctx) {
+    return handleCloudflareRequest(request, env);
+  },
+};

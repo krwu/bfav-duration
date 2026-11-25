@@ -2,33 +2,31 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createBiliClient } from '../../server/bili-client.js';
-import { computeSummary } from '../../server/summary-service.js';
+import { handleMediaPage, handlePartDuration, handleTicket } from '../../server/handlers.js';
+import { createRateLimiter } from '../../server/rate-limit.js';
+import { resolveSecret, verifyTicket } from '../../server/ticket.js';
+import { NOW, fixedBytes } from './helpers.js';
+import { collectSummary } from '../../src/collect-summary';
 
 /**
- * End-to-end offline golden case: the ONLY thing mocked is the HTTP transport.
- * The real client, real pagination, real orchestration and real pure functions
- * all run against the recorded API samples from docs/.
+ * End-to-end offline golden case on the production pipeline:
+ * collectSummary (browser orchestration) -> /api/media-page + /api/part-duration
+ * handlers -> real Bilibili client. The ONLY thing mocked is the HTTP transport
+ * to Bilibili; the samples come from tests/fixtures/.
  */
 const readFixture = (name) =>
   JSON.parse(readFileSync(join(process.cwd(), 'tests/fixtures', name), 'utf8'));
 
 const mediaSample = readFixture('resource-list-p1.json');
 const pagelistSample = readFixture('pagelist.json');
-const initSample = readFixture('init-set-cookie.json');
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
 function goldenEnvironment(overrides = {}) {
   const calls = [];
   const { body = mediaSample, pagelistBody = pagelistSample } = overrides;
-  const fetchImpl = async (url, init) => {
+  const biliFetch = async (url, init) => {
     calls.push({ url, init });
-    if (url.startsWith('https://space.bilibili.com')) {
-      return new Response('<html>验证码</html>', {
-        status: 200,
-        headers: initSample.setCookie.map((line) => ['set-cookie', line]),
-      });
-    }
     if (url.includes('/x/v3/fav/resource/list')) {
       return new Response(JSON.stringify(body), {
         status: 200,
@@ -44,29 +42,49 @@ function goldenEnvironment(overrides = {}) {
     throw new Error(`unexpected request: ${url}`);
   };
   const client = createBiliClient({
-    fetchImpl,
+    fetchImpl: biliFetch,
     now: () => 1700000000000,
     rng: () => 0.5,
     timeoutMs: 0,
     sleep: async () => {},
   });
-  return {
+  const handlerDeps = {
     client,
-    calls,
-    deps: { now: () => 0, sleep: async () => {}, rng: () => 0.5 },
+    localSessionOnly: true,
+    now: () => NOW,
+    rng: () => 0.5,
+    rateLimiter: createRateLimiter(),
+    randomBytes: fixedBytes,
   };
+  // A tiny cookie jar: the browser stores Set-Cookie and replays it.
+  const jar = { cookie: '' };
+  const apiFetch = async (url, init = {}) => {
+    const headers = { ...init.headers };
+    if (jar.cookie) headers.cookie = jar.cookie;
+    const req = new Request(`https://example.com${url}`, { headers });
+    const { pathname } = new URL(req.url);
+    let res;
+    if (pathname === '/api/ticket') res = await handleTicket(req, handlerDeps);
+    else if (pathname === '/api/media-page') res = await handleMediaPage(req, handlerDeps);
+    else if (pathname === '/api/part-duration') res = await handlePartDuration(req, handlerDeps);
+    else throw new Error(`unexpected api call: ${url}`);
+    const setCookie = res.headers.get('set-cookie');
+    if (setCookie) jar.cookie = setCookie.split(';')[0];
+    return res;
+  };
+  return { calls, apiFetch, jar };
 }
+
+const run = (apiFetch, input) =>
+  collectSummary(input, { fetchImpl: apiFetch, sleep: async () => {}, rng: () => 0.5 });
 
 const resourceCalls = (calls) => calls.filter((c) => c.url.includes('/x/v3/fav/resource/list'));
 const pagelistCalls = (calls) => calls.filter((c) => c.url.includes('/x/player/pagelist'));
 
 describe('golden case — docs 收藏夹「示例UP主」(29 videos, all single-part)', () => {
   it('default (只统计 1P) yields 29 videos / 02:04:07 with zero pagelist calls', async () => {
-    const { client, calls, deps } = goldenEnvironment();
-    const result = await computeSummary(
-      { mediaId: 900000001, allParts: false, mid: 100000001 },
-      { ...deps, client },
-    );
+    const { calls, apiFetch } = goldenEnvironment();
+    const result = await run(apiFetch, { mediaId: 900000001, allParts: false, mid: 100000001 });
 
     expect(result.ok).toBe(true);
     expect(result.folderTitle).toBe('示例UP主');
@@ -82,17 +100,14 @@ describe('golden case — docs 收藏夹「示例UP主」(29 videos, all single-
     expect(resourceCalls(calls)).toHaveLength(1);
     expect(new URL(resourceCalls(calls)[0].url).searchParams.get('pn')).toBe('1');
     expect(pagelistCalls(calls)).toHaveLength(0);
-    // The harvested cookie really reaches the API request.
+    // The locally minted anonymous fingerprint really reaches the API request.
     expect(resourceCalls(calls)[0].init.headers.cookie).toContain('buvid3=');
     expect(resourceCalls(calls)[0].init.headers.cookie).toContain('b_nut=1700000000');
   });
 
   it('allParts=true yields the same total (no multi-part videos) and still no pagelist', async () => {
-    const { client, calls, deps } = goldenEnvironment();
-    const result = await computeSummary(
-      { mediaId: 900000001, allParts: true, mid: 100000001 },
-      { ...deps, client },
-    );
+    const { calls, apiFetch } = goldenEnvironment();
+    const result = await run(apiFetch, { mediaId: 900000001, allParts: true, mid: 100000001 });
     expect(result.videoCount).toBe(29);
     expect(result.durationText).toBe('02:04:07');
     expect(pagelistCalls(calls)).toHaveLength(0);
@@ -105,11 +120,8 @@ describe('golden case — docs 收藏夹「示例UP主」(29 videos, all single-
     const pagelistBody = clone(pagelistSample);
     pagelistBody.data[0].duration = 100;
 
-    const { client, calls, deps } = goldenEnvironment({ body, pagelistBody });
-    const result = await computeSummary(
-      { mediaId: 900000001, allParts: false, mid: 100000001 },
-      { ...deps, client },
-    );
+    const { calls, apiFetch } = goldenEnvironment({ body, pagelistBody });
+    const result = await run(apiFetch, { mediaId: 900000001, allParts: false, mid: 100000001 });
     // 7447 - 289 (original) + 100 (P1) = 7258 -> 02:00:58
     expect(result.totalSeconds).toBe(7258);
     expect(result.durationText).toBe('02:00:58');
@@ -118,5 +130,31 @@ describe('golden case — docs 收藏夹「示例UP主」(29 videos, all single-
     expect(result.items[0]).toMatchObject({ source: 'pagelist', seconds: 100, partCount: 3 });
     expect(pagelistCalls(calls)).toHaveLength(1);
     expect(new URL(pagelistCalls(calls)[0].url).searchParams.get('bvid')).toBe('BV1TG411W7yx');
+  });
+});
+
+describe('golden case — rate limiting on the production pipeline', () => {
+  it('a whole statistic (pages + part lookups) uses exactly one run', async () => {
+    const body = clone(mediaSample);
+    body.data.medias[0].page = 3;
+    body.data.medias[1].page = 2;
+    const { apiFetch, jar } = goldenEnvironment({ body });
+    await run(apiFetch, { mediaId: 900000001, allParts: false, mid: 100000001 });
+
+    const token = jar.cookie.split('=').slice(1).join('=');
+    const { payload } = await verifyTicket(token, resolveSecret(), NOW);
+    expect(payload.runs).toEqual([NOW]);
+    expect(payload.runMedia).toBe(900000001);
+  });
+
+  it('the 6th statistic within 10 minutes is refused with a friendly message', async () => {
+    const { calls, apiFetch } = goldenEnvironment();
+    for (let i = 0; i < 5; i += 1) {
+      const result = await run(apiFetch, { mediaId: 900000001 + i, allParts: true });
+      expect(result.videoCount).toBe(29);
+    }
+    const before = resourceCalls(calls).length;
+    await expect(run(apiFetch, { mediaId: 900000099, allParts: true })).rejects.toThrow('统计过于频繁');
+    expect(resourceCalls(calls)).toHaveLength(before);
   });
 });

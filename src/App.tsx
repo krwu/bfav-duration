@@ -2,7 +2,7 @@ import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
 import { createInitialState, reducer, type Folder } from './reducer';
 import { loadValues, saveValues } from './storage';
 import { resolveSubmission } from './input';
-import { getFolders } from './api';
+import { acquireTicket, getFolders } from './api';
 import { collectSummary } from './collect-summary';
 import { sourceLabel } from './format';
 
@@ -13,6 +13,12 @@ export default function App() {
   const [state, dispatch] = useReducer(reducer, undefined, () => createInitialState(loadValues()));
   const [fieldError, setFieldError] = useState<string | null>(null);
   const runIdRef = useRef(0);
+
+  // Pre-fetch the visit ticket cookie. Best-effort: the API layer also fetches
+  // one on demand if a request is rejected for a missing/expired ticket.
+  useEffect(() => {
+    acquireTicket().catch(() => undefined);
+  }, []);
 
   // Persist mid / folder id / the multi-part toggle so returning users are
   // prefilled. Best-effort: storage.ts swallows private-mode errors.

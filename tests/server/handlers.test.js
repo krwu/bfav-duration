@@ -1,21 +1,29 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   parsePositiveId,
-  parseAllParts,
   handleFolders,
-  handleSummary,
   handleMediaPage,
   handlePartDuration,
+  handleTicket,
   SESSION_HEADER,
 } from '../../server/handlers.js';
 import { BiliApiError, createBiliClient } from '../../server/bili-client.js';
+import { createRateLimiter } from '../../server/rate-limit.js';
+import {
+  TICKET_COOKIE_NAME,
+  createTicketPayload,
+  resolveSecret,
+  signTicket,
+  verifyTicket,
+} from '../../server/ticket.js';
 import { encodeSession, decodeSession } from '../../shared/session.js';
 import { onRequestGet as foldersOnGet } from '../../cloud-functions/api/folders.js';
-import { onRequestGet as summaryOnGet } from '../../cloud-functions/api/summary.js';
+import { onRequestGet as ticketOnGet } from '../../cloud-functions/api/ticket.js';
 import { onRequestGet as mediaPageOnGet } from '../../cloud-functions/api/media-page.js';
 import { onRequestGet as partDurationOnGet } from '../../cloud-functions/api/part-duration.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { NOW, activeRun, authed, call, cookieFrom, fixedBytes } from './helpers.js';
 
 const request = (path, headers) =>
   new Request(`https://example.com${path}`, headers ? { headers } : undefined);
@@ -59,13 +67,128 @@ describe('parsePositiveId', () => {
   );
 });
 
-describe('parseAllParts', () => {
-  it.each(['1', 'true', 'TRUE', 'yes', 'on'])('treats %s as true', (value) => {
-    expect(parseAllParts(value)).toBe(true);
+describe('handleTicket', () => {
+  it('issues an HttpOnly session cookie for a first visit', async () => {
+    const rateLimiter = createRateLimiter();
+    const res = await handleTicket(request('/api/ticket'), { now: () => NOW, rateLimiter, randomBytes: fixedBytes });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const setCookie = res.headers.get('set-cookie');
+    expect(setCookie).toMatch(/^fav_ticket=[\w-]+\.[\w-]+; HttpOnly; SameSite=Lax; Path=\/api; Secure$/);
+    expect(setCookie).not.toContain('Max-Age');
+    await expect(res.json()).resolves.toEqual({
+      ok: true,
+      reused: false,
+      expiresAt: NOW + 30 * 60 * 1000,
+      remainingRuns: 5,
+    });
+    const token = setCookie.split(';')[0].split('=').slice(1).join('=');
+    const verified = await verifyTicket(token, resolveSecret(), NOW);
+    expect(verified.ok).toBe(true);
+    expect(verified.payload.id).toBe('0102030405060708090a0b0c0d0e0f10');
   });
 
-  it.each([null, '', '0', 'false', 'no', 'random'])('treats %s as false', (value) => {
-    expect(parseAllParts(value)).toBe(false);
+  it('omits Secure on plain http (local dev)', async () => {
+    const res = await handleTicket(new Request('http://localhost:8787/api/ticket'), {
+      now: () => NOW,
+      rateLimiter: createRateLimiter(),
+    });
+    expect(res.headers.get('set-cookie')).not.toContain('Secure');
+  });
+
+  it('reuses a valid ticket without issuing a new cookie or resetting quota', async () => {
+    const a = await authed({ payload: { runs: [NOW - 1000, NOW - 500] } });
+    const res = await handleTicket(request('/api/ticket', a.headers), a.deps);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie')).toBeNull();
+    await expect(res.json()).resolves.toMatchObject({ ok: true, reused: true, remainingRuns: 3 });
+  });
+
+  it('issues a new ticket for an expired or tampered cookie', async () => {
+    const expired = await authed();
+    const later = { ...expired.deps, now: () => NOW + 31 * 60 * 1000 };
+    const res1 = await handleTicket(request('/api/ticket', expired.headers), later);
+    expect(res1.headers.get('set-cookie')).toContain('fav_ticket=');
+    expect((await res1.json()).reused).toBe(false);
+
+    const res2 = await handleTicket(
+      request('/api/ticket', { cookie: `${TICKET_COOKIE_NAME}=${expired.token}x` }),
+      expired.deps,
+    );
+    expect((await res2.json()).reused).toBe(false);
+  });
+
+  it('limits new tickets per IP with a 429 and Retry-After', async () => {
+    const rateLimiter = createRateLimiter();
+    const deps = { now: () => NOW, rateLimiter };
+    for (let i = 0; i < 5; i += 1) {
+      const ok = await handleTicket(request('/api/ticket', { 'cf-connecting-ip': '9.9.9.9' }), deps);
+      expect(ok.status).toBe(200);
+    }
+    const res = await handleTicket(request('/api/ticket', { 'cf-connecting-ip': '9.9.9.9' }), deps);
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('600');
+    expect(res.headers.get('set-cookie')).toBeNull();
+    await expect(res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { stage: 'rate-limit', code: 'ip-ticket-limit', retryAfter: 600 },
+    });
+  });
+});
+
+describe('ticket guard (all proxy endpoints)', () => {
+  const targets = [
+    ['folders', handleFolders, '/api/folders?mid=1'],
+    ['media-page', handleMediaPage, '/api/media-page?mediaId=1&pn=1'],
+    ['part-duration', handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx'],
+  ];
+
+  it.each(targets)('%s: no cookie -> 403 missing-ticket, no upstream call', async (_n, handler, path) => {
+    const client = fakeFoldersClient();
+    const res = await handler(request(path), { client, now: () => NOW, rateLimiter: createRateLimiter() });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { stage: 'auth', code: 'missing-ticket' },
+    });
+    expect(client.bootstrap).not.toHaveBeenCalled();
+  });
+
+  it.each(targets)('%s: forged cookie -> 403 invalid-ticket', async (_n, handler, path) => {
+    const a = await authed({ headers: { cookie: `${TICKET_COOKIE_NAME}=forged.token` } });
+    const res = await handler(request(path, a.headers), { ...a.deps, client: fakeFoldersClient() });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({ error: { stage: 'auth', code: 'invalid-ticket' } });
+  });
+
+  it.each(targets)('%s: expired cookie -> 403 expired-ticket', async (_n, handler, path) => {
+    const a = await authed();
+    const res = await handler(request(path, a.headers), {
+      ...a.deps,
+      now: () => NOW + 31 * 60 * 1000,
+      client: fakeFoldersClient(),
+    });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({ error: { stage: 'auth', code: 'expired-ticket' } });
+  });
+
+  it('validates input before the ticket (bad input is a 400, not a 403)', async () => {
+    expect((await handleFolders(request('/api/folders'))).status).toBe(400);
+    expect((await handleMediaPage(request('/api/media-page?mediaId=1'))).status).toBe(400);
+    expect((await handlePartDuration(request('/api/part-duration?bvid=abc'))).status).toBe(400);
+  });
+
+  it('a ticket signed with another secret is rejected; RATE_LIMIT_SECRET via env is honoured', async () => {
+    const payload = createTicketPayload({ now: NOW, randomBytes: fixedBytes });
+    const token = await signTicket(payload, 'env-secret');
+    const headers = { cookie: `${TICKET_COOKIE_NAME}=${token}` };
+    const deps = { now: () => NOW, rateLimiter: createRateLimiter(), client: fakeFoldersClient() };
+    expect((await handleFolders(request('/api/folders?mid=1', headers), deps)).status).toBe(403);
+    const ok = await handleFolders(request('/api/folders?mid=1', headers), {
+      ...deps,
+      env: { RATE_LIMIT_SECRET: 'env-secret' },
+    });
+    expect(ok.status).toBe(200);
   });
 });
 
@@ -83,7 +206,7 @@ describe('handleFolders', () => {
 
   it('returns the folder list and bootstraps a cookie first', async () => {
     const client = fakeFoldersClient();
-    const res = await handleFolders(request('/api/folders?mid=100000001'), { client });
+    const res = await call(handleFolders, '/api/folders?mid=100000001', { deps: { client } });
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
     expect(res.headers.get('content-type')).toContain('application/json');
@@ -95,11 +218,35 @@ describe('handleFolders', () => {
     expect(client.fetchFolders).toHaveBeenCalledWith(100000001, 'COOKIE');
   });
 
+  it('writes the updated ticket (one folders lookup recorded)', async () => {
+    const res = await call(handleFolders, '/api/folders?mid=1', { deps: { client: fakeFoldersClient() } });
+    const token = cookieFrom(res).split('=').slice(1).join('=');
+    const verified = await verifyTicket(token, resolveSecret(), NOW);
+    expect(verified.payload.folders).toEqual([NOW]);
+  });
+
+  it('rate limits rapid lookups with 429 + Retry-After and no upstream call', async () => {
+    const client = fakeFoldersClient();
+    const a = await authed({ deps: { client } });
+    for (let i = 0; i < 4; i += 1) {
+      expect((await handleFolders(request('/api/folders?mid=1', a.headers), a.deps)).status).toBe(200);
+    }
+    const res = await handleFolders(request('/api/folders?mid=1', a.headers), a.deps);
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { stage: 'rate-limit', code: 'rate-limited' },
+    });
+    expect(client.fetchFolders).toHaveBeenCalledTimes(4);
+  });
+
   it('reuses a session header and skips bootstrap', async () => {
     const client = fakeFoldersClient();
     const token = encodeSession('COOKIE');
-    const res = await handleFolders(request('/api/folders?mid=100000001', { [SESSION_HEADER]: token }), {
-      client,
+    const res = await call(handleFolders, '/api/folders?mid=100000001', {
+      deps: { client },
+      headers: { [SESSION_HEADER]: token },
     });
     expect(res.status).toBe(200);
     expect(client.bootstrap).not.toHaveBeenCalled();
@@ -108,11 +255,8 @@ describe('handleFolders', () => {
 
   it('mints a local fingerprint when localSessionOnly is set', async () => {
     const client = fakeFoldersClient();
-    const res = await handleFolders(request('/api/folders?mid=100000001'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleFolders, '/api/folders?mid=100000001', {
+      deps: { client, localSessionOnly: true, now: () => NOW, rng: () => 0.5 },
     });
     expect(client.bootstrap).not.toHaveBeenCalled();
     const body = await res.json();
@@ -127,7 +271,7 @@ describe('handleFolders', () => {
         throw new BiliApiError('folders', -352, '风控校验失败');
       }),
     });
-    await handleFolders(request('/api/folders?mid=1'), { client });
+    await call(handleFolders, '/api/folders?mid=1', { deps: { client } });
     expect(errorSpy).toHaveBeenCalledWith(
       '[fav-duration] upstream error',
       expect.stringContaining('"stage":"folders"'),
@@ -135,14 +279,15 @@ describe('handleFolders', () => {
     expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('SESSDATA');
   });
 
-  it('maps an upstream BiliApiError to 502 with the stage/code', async () => {
+  it('maps an upstream BiliApiError to 502 with the stage/code (and still counts the lookup)', async () => {
     const client = fakeFoldersClient({
       fetchFolders: vi.fn(async () => {
         throw new BiliApiError('folders', -352, '风控校验失败');
       }),
     });
-    const res = await handleFolders(request('/api/folders?mid=1'), { client });
+    const res = await call(handleFolders, '/api/folders?mid=1', { deps: { client } });
     expect(res.status).toBe(502);
+    expect(cookieFrom(res)).toContain('fav_ticket=');
     await expect(res.json()).resolves.toMatchObject({
       ok: false,
       error: { stage: 'folders', code: -352 },
@@ -155,59 +300,9 @@ describe('handleFolders', () => {
         throw new Error('boom');
       }),
     });
-    const res = await handleFolders(request('/api/folders?mid=1'), { client });
+    const res = await call(handleFolders, '/api/folders?mid=1', { deps: { client } });
     expect(res.status).toBe(500);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'internal' } });
-  });
-});
-
-describe('handleSummary', () => {
-  it('rejects a missing / invalid mediaId with 400', async () => {
-    expect((await handleSummary(request('/api/summary'))).status).toBe(400);
-    expect((await handleSummary(request('/api/summary?mediaId=abc'))).status).toBe(400);
-  });
-
-  it('passes parsed input to the orchestrator and returns its result', async () => {
-    const computeSummary = vi.fn(async () => ({
-      ok: true,
-      videoCount: 29,
-      durationText: '02:04:07',
-    }));
-    const res = await handleSummary(
-      request('/api/summary?mediaId=900000001&allParts=1&mid=100000001'),
-      { client: fakeFoldersClient(), computeSummary },
-    );
-    expect(res.status).toBe(200);
-    expect(res.headers.get('cache-control')).toBe('no-store');
-    expect(await res.json()).toMatchObject({ ok: true, videoCount: 29, durationText: '02:04:07' });
-    expect(computeSummary).toHaveBeenCalledWith(
-      { mediaId: 900000001, allParts: true, mid: 100000001 },
-      expect.objectContaining({ client: expect.any(Object) }),
-    );
-  });
-
-  it('defaults allParts to false and mid to null', async () => {
-    const computeSummary = vi.fn(async () => ({ ok: true }));
-    await handleSummary(request('/api/summary?mediaId=900000001'), {
-      client: fakeFoldersClient(),
-      computeSummary,
-    });
-    expect(computeSummary).toHaveBeenCalledWith(
-      { mediaId: 900000001, allParts: false, mid: null },
-      expect.anything(),
-    );
-  });
-
-  it('maps an upstream error to 502', async () => {
-    const computeSummary = vi.fn(async () => {
-      throw new BiliApiError('media', -404, '啥都木有');
-    });
-    const res = await handleSummary(request('/api/summary?mediaId=1'), {
-      client: fakeFoldersClient(),
-      computeSummary,
-    });
-    expect(res.status).toBe(502);
-    await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media', code: -404 } });
   });
 });
 
@@ -221,6 +316,7 @@ describe('handleMediaPage', () => {
     })),
     ...overrides,
   });
+  const localDeps = { localSessionOnly: true, now: () => NOW, rng: () => 0.5 };
 
   it('rejects missing mediaId or pn', async () => {
     expect((await handleMediaPage(request('/api/media-page'))).status).toBe(400);
@@ -228,10 +324,10 @@ describe('handleMediaPage', () => {
     expect((await handleMediaPage(request('/api/media-page?mediaId=abc&pn=1'))).status).toBe(400);
   });
 
-  it('returns one page and a session', async () => {
+  it('pn=1 returns one page, a session and a ticket carrying the new run', async () => {
     const client = pageClient();
-    const res = await handleMediaPage(request('/api/media-page?mediaId=900000001&pn=1&mid=100000001'), {
-      client,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=900000001&pn=1&mid=100000001', {
+      deps: { client },
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -240,16 +336,76 @@ describe('handleMediaPage', () => {
     expect(body.info.title).toBe('示例UP主');
     expect(decodeSession(body.session)).toBe('COOKIE');
     expect(client.fetchMediaPage).toHaveBeenCalledWith(900000001, 1, 'COOKIE', { mid: 100000001 });
+
+    const token = cookieFrom(res).split('=').slice(1).join('=');
+    const { payload } = await verifyTicket(token, resolveSecret(), NOW);
+    expect(payload.runs).toEqual([NOW]);
+    expect(payload.runMedia).toBe(900000001);
+    expect(payload.runId).toMatch(/^[0-9a-f]{32}$/);
+    expect(payload.runExp).toBe(NOW + 10 * 60 * 1000);
+  });
+
+  it('pn>1 without a run is a 403 (stage run) and never reaches Bilibili', async () => {
+    const client = pageClient();
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=2', { deps: { client } });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({ error: { stage: 'run', code: 'missing-run' } });
+    expect(client.fetchMediaPage).not.toHaveBeenCalled();
+  });
+
+  it('pn>1 rides on the active run without rewriting the ticket', async () => {
+    const client = pageClient();
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=2', {
+      deps: { client },
+      payload: activeRun(1),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(client.fetchMediaPage).toHaveBeenCalledWith(1, 2, 'COOKIE', { mid: null });
+  });
+
+  it('pn>1 for a different folder than the active run is a 403', async () => {
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=2&pn=2', {
+      deps: { client: pageClient() },
+      payload: activeRun(1),
+    });
+    expect(res.status).toBe(403);
+  });
+
+  it('the 6th statistic within 10 minutes is a 429 with a friendly message', async () => {
+    const client = pageClient();
+    const a = await authed({ deps: { client } });
+    let cookie = a.headers.cookie;
+    for (let i = 0; i < 5; i += 1) {
+      const ok = await handleMediaPage(request(`/api/media-page?mediaId=${100 + i}&pn=1`, { cookie }), a.deps);
+      expect(ok.status).toBe(200);
+      cookie = cookieFrom(ok);
+    }
+    const res = await handleMediaPage(request('/api/media-page?mediaId=999&pn=1', { cookie }), a.deps);
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('600');
+    const body = await res.json();
+    expect(body.error).toMatchObject({ stage: 'rate-limit', code: 'run-limit', retryAfter: 600 });
+    expect(body.error.message).toContain('统计过于频繁');
+    expect(client.fetchMediaPage).toHaveBeenCalledTimes(5);
+  });
+
+  it('a stale cookie cannot reset the counter on the same instance', async () => {
+    const client = pageClient();
+    const a = await authed({ deps: { client } });
+    for (let i = 0; i < 5; i += 1) {
+      await handleMediaPage(request(`/api/media-page?mediaId=${100 + i}&pn=1`, a.headers), a.deps);
+    }
+    // Always sending the very first cookie (no runs) is still rejected.
+    const res = await handleMediaPage(request('/api/media-page?mediaId=999&pn=1', a.headers), a.deps);
+    expect(res.status).toBe(429);
   });
 
   it('maps code != 0 from the transport client to 502', async () => {
     const fetchImpl = vi.fn(async () => jsonHttp({ code: -352, message: '风控', ttl: 1, data: null }));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=1&pn=1'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', {
+      deps: { client, ...localDeps },
     });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media', code: -352 } });
@@ -261,7 +417,7 @@ describe('handleMediaPage', () => {
         throw new BiliApiError('media', -404, '啥都木有');
       }),
     });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=1&pn=1'), { client });
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', { deps: { client } });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { code: -404 } });
   });
@@ -269,11 +425,8 @@ describe('handleMediaPage', () => {
   it('maps HTTP errors to 502', async () => {
     const fetchImpl = vi.fn(async () => jsonHttp({ code: 0, message: 'OK' }, 502));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=1&pn=1'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', {
+      deps: { client, ...localDeps },
     });
     expect(res.status).toBe(502);
   });
@@ -283,11 +436,8 @@ describe('handleMediaPage', () => {
       throw new Error('ECONNRESET');
     });
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=1&pn=1'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', {
+      deps: { client, ...localDeps },
     });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media' } });
@@ -296,11 +446,8 @@ describe('handleMediaPage', () => {
   it('accepts data: null as invalid-data from the real client', async () => {
     const fetchImpl = vi.fn(async () => jsonHttp({ code: 0, message: 'OK', ttl: 1, data: null }));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=1&pn=1'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', {
+      deps: { client, ...localDeps },
     });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media' } });
@@ -314,11 +461,8 @@ describe('handleMediaPage', () => {
       }),
     );
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handleMediaPage(request('/api/media-page?mediaId=900000001&pn=1'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handleMediaPage, '/api/media-page?mediaId=900000001&pn=1', {
+      deps: { client, ...localDeps },
     });
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -333,16 +477,30 @@ describe('handlePartDuration', () => {
     fetchFirstPartDuration: vi.fn(async () => 289),
     ...overrides,
   });
+  const withRun = { payload: activeRun(1) };
+  const localDeps = { localSessionOnly: true, now: () => NOW, rng: () => 0.5 };
 
   it('rejects a missing or illegal bvid', async () => {
     expect((await handlePartDuration(request('/api/part-duration'))).status).toBe(400);
     expect((await handlePartDuration(request('/api/part-duration?bvid=abc'))).status).toBe(400);
   });
 
-  it('returns the first-part duration', async () => {
+  it('requires an active run (403 missing-run, no upstream call)', async () => {
     const client = partClient();
-    const res = await handlePartDuration(request('/api/part-duration?bvid=BV1TG411W7yx'), { client });
+    const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', { deps: { client } });
+    expect(res.status).toBe(403);
+    await expect(res.json()).resolves.toMatchObject({ error: { stage: 'run', code: 'missing-run' } });
+    expect(client.fetchFirstPartDuration).not.toHaveBeenCalled();
+  });
+
+  it('returns the first-part duration without rewriting the ticket', async () => {
+    const client = partClient();
+    const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
+      deps: { client },
+      ...withRun,
+    });
     expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie')).toBeNull();
     const body = await res.json();
     expect(body).toMatchObject({ ok: true, bvid: 'BV1TG411W7yx', duration: 289 });
     expect(decodeSession(body.session)).toBe('COOKIE');
@@ -355,11 +513,9 @@ describe('handlePartDuration', () => {
     };
     const fetchImpl = vi.fn(async () => jsonHttp(broken));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handlePartDuration(request('/api/part-duration?bvid=BV1TG411W7yx'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
+      deps: { client, ...localDeps },
+      ...withRun,
     });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'pagelist' } });
@@ -368,38 +524,70 @@ describe('handlePartDuration', () => {
   it('maps pagelist business errors to 502', async () => {
     const fetchImpl = vi.fn(async () => jsonHttp({ code: -404, message: '啥都木有', ttl: 1, data: null }));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
-    const res = await handlePartDuration(request('/api/part-duration?bvid=BV1TG411W7yx'), {
-      client,
-      localSessionOnly: true,
-      now: () => 1_700_000_000_000,
-      rng: () => 0.5,
+    const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
+      deps: { client, ...localDeps },
+      ...withRun,
     });
     expect(res.status).toBe(502);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { code: -404 } });
   });
 });
 
-describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
-  it('/api/folders wrapper forwards the request and returns JSON', async () => {
-    const client = fakeFoldersClient();
-    const res = await foldersOnGet({ request: request('/api/folders?mid=100000001'), deps: { client } });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, count: 2 });
-  });
+describe('ticket -> media-page -> part-duration (cookie hand-off, as the browser does it)', () => {
+  it('works end to end across rotating Set-Cookie values', async () => {
+    const client = {
+      bootstrap: vi.fn(async () => 'COOKIE'),
+      fetchFolders: vi.fn(async () => ({ count: 0, folders: [] })),
+      fetchMediaPage: vi.fn(async () => ({ info: {}, medias: [], hasMore: false })),
+      fetchFirstPartDuration: vi.fn(async () => 7),
+    };
+    const deps = { now: () => NOW, rateLimiter: createRateLimiter(), client };
 
-  it('/api/summary wrapper forwards the request and returns JSON', async () => {
-    const computeSummary = vi.fn(async () => ({ ok: true, videoCount: 29, durationText: '02:04:07' }));
-    const res = await summaryOnGet({
-      request: request('/api/summary?mediaId=900000001'),
-      deps: { client: fakeFoldersClient(), computeSummary },
+    const t = await handleTicket(request('/api/ticket'), deps);
+    let cookie = cookieFrom(t);
+    const folders = await handleFolders(request('/api/folders?mid=5', { cookie }), deps);
+    expect(folders.status).toBe(200);
+    cookie = cookieFrom(folders);
+    const page = await handleMediaPage(request('/api/media-page?mediaId=9&pn=1', { cookie }), deps);
+    expect(page.status).toBe(200);
+    cookie = cookieFrom(page);
+    const part = await handlePartDuration(request('/api/part-duration?bvid=BV1TG411W7yx', { cookie }), deps);
+    expect(part.status).toBe(200);
+    expect(await part.json()).toMatchObject({ duration: 7 });
+  });
+});
+
+describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
+  const wrap = async (path, { payload, headers } = {}) => {
+    const a = await authed({ payload, headers });
+    return { request: request(path, a.headers), deps: a.deps };
+  };
+
+  it('/api/ticket wrapper issues a ticket', async () => {
+    const res = await ticketOnGet({
+      request: request('/api/ticket'),
+      deps: { now: () => NOW, rateLimiter: createRateLimiter() },
     });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, durationText: '02:04:07' });
+    expect(res.headers.get('set-cookie')).toContain('fav_ticket=');
+  });
+
+  it('/api/folders wrapper forwards the request and returns JSON', async () => {
+    const client = fakeFoldersClient();
+    const ctx = await wrap('/api/folders?mid=100000001');
+    const res = await foldersOnGet({ request: ctx.request, deps: { ...ctx.deps, client } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, count: 2 });
   });
 
   it('wrappers reject bad input without any network call', async () => {
     const res = await foldersOnGet({ request: request('/api/folders'), deps: {} });
     expect(res.status).toBe(400);
+  });
+
+  it('wrappers reject a missing ticket with 403', async () => {
+    const res = await foldersOnGet({ request: request('/api/folders?mid=1'), deps: {} });
+    expect(res.status).toBe(403);
   });
 
   it('/api/media-page wrapper forwards the request', async () => {
@@ -411,10 +599,8 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
         hasMore: false,
       })),
     };
-    const res = await mediaPageOnGet({
-      request: request('/api/media-page?mediaId=1&pn=1'),
-      deps: { client },
-    });
+    const ctx = await wrap('/api/media-page?mediaId=1&pn=1');
+    const res = await mediaPageOnGet({ request: ctx.request, deps: { ...ctx.deps, client } });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, pn: 1, medias: [] });
   });
@@ -424,10 +610,8 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
       bootstrap: vi.fn(async () => 'COOKIE'),
       fetchFirstPartDuration: vi.fn(async () => 12),
     };
-    const res = await partDurationOnGet({
-      request: request('/api/part-duration?bvid=BV1TG411W7yx'),
-      deps: { client },
-    });
+    const ctx = await wrap('/api/part-duration?bvid=BV1TG411W7yx', { payload: activeRun(1) });
+    const res = await partDurationOnGet({ request: ctx.request, deps: { ...ctx.deps, client } });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, duration: 12 });
   });

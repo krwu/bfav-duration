@@ -1,10 +1,10 @@
-import type { Folder, Summary } from './reducer';
+import type { Folder } from './reducer';
 import { SESSION_HEADER } from '../shared/session.js';
 
 interface ApiErrorBody {
   ok?: boolean;
   message?: string;
-  error?: { stage?: string; code?: string | number; message?: string };
+  error?: { stage?: string; code?: string | number; message?: string; retryAfter?: number };
   session?: string | null;
 }
 
@@ -18,6 +18,16 @@ export function normalizeError(status: number, body: unknown): string {
   const message = err?.message ?? parsed?.message ?? '';
 
   if (status === 400) return message || '输入有误，请检查 mid / 收藏夹 id';
+  // Rate limit: the server already words the wait time; keep it verbatim.
+  if (status === 429) {
+    const retryAfter = err?.retryAfter;
+    return (
+      message ||
+      (retryAfter ? `操作过于频繁，请约 ${retryAfter} 秒后再试` : '操作过于频繁，请稍后再试')
+    );
+  }
+  if (status === 403 && stage === 'auth') return '访问凭据无效或已过期，请刷新页面后重试';
+  if (status === 403 && stage === 'run') return message || '统计会话已失效，请重新开始统计';
   // Keep the upstream detail visible — a datacenter IP can fail the init
   // request for many different reasons and a generic message hides the cause.
   if (stage === 'bootstrap') {
@@ -42,17 +52,55 @@ async function readJson(res: Response): Promise<unknown> {
 function sessionInit(session?: string | null): RequestInit {
   const headers: Record<string, string> = {};
   if (session) headers[SESSION_HEADER] = session;
-  return { headers };
+  // The visit ticket is an HttpOnly cookie; send it on every API call.
+  return { headers, credentials: 'same-origin' };
 }
 
-async function request(url: string, fetchImpl: typeof fetch, session?: string | null): Promise<unknown> {
+async function send(
+  url: string,
+  fetchImpl: typeof fetch,
+  session?: string | null,
+): Promise<{ res: Response; body: unknown }> {
   let res: Response;
   try {
     res = await fetchImpl(url, sessionInit(session));
   } catch {
     throw new Error('网络请求失败，请稍后重试');
   }
+  return { res, body: await readJson(res) };
+}
+
+function isAuthFailure(res: Response, body: unknown): boolean {
+  return res.status === 403 && (body as ApiErrorBody | null)?.error?.stage === 'auth';
+}
+
+/**
+ * Request (or reuse) the visit ticket cookie. Reusing keeps the used quota, so
+ * calling this on every page load never resets the rate limit.
+ */
+export async function acquireTicket(
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ reused: boolean; remainingRuns: number }> {
+  let res: Response;
+  try {
+    res = await fetchImpl('/api/ticket', { credentials: 'same-origin' });
+  } catch {
+    throw new Error('网络请求失败，请稍后重试');
+  }
   const body = await readJson(res);
+  const parsed = body && typeof body === 'object' ? (body as ApiErrorBody & Record<string, unknown>) : null;
+  if (!res.ok || parsed?.ok === false) throw new Error(normalizeError(res.status, body));
+  return { reused: Boolean(parsed?.reused), remainingRuns: Number(parsed?.remainingRuns) || 0 };
+}
+
+async function request(url: string, fetchImpl: typeof fetch, session?: string | null): Promise<unknown> {
+  let { res, body } = await send(url, fetchImpl, session);
+  // Missing / expired ticket (e.g. a tab left open past its lifetime): get a
+  // fresh one and retry once. Rate-limit (429) responses are never retried.
+  if (isAuthFailure(res, body)) {
+    await acquireTicket(fetchImpl).catch(() => undefined);
+    ({ res, body } = await send(url, fetchImpl, session));
+  }
   const failed =
     !res.ok || (body !== null && typeof body === 'object' && (body as ApiErrorBody).ok === false);
   if (failed) throw new Error(normalizeError(res.status, body));
@@ -78,24 +126,6 @@ export async function getFolders(
     folders: Array.isArray(body.folders) ? body.folders : [],
     session: typeof body.session === 'string' ? body.session : null,
   };
-}
-
-export interface SummaryParams {
-  mediaId: number;
-  allParts: boolean;
-  mid?: number | null;
-}
-
-export async function getSummary(
-  params: SummaryParams,
-  fetchImpl: typeof fetch = fetch,
-): Promise<Summary> {
-  const query = new URLSearchParams({
-    mediaId: String(params.mediaId),
-    allParts: params.allParts ? '1' : '0',
-  });
-  if (params.mid) query.set('mid', String(params.mid));
-  return (await request(`/api/summary?${query.toString()}`, fetchImpl)) as Summary;
 }
 
 export interface MediaPage {

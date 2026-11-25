@@ -30,4 +30,36 @@ describe('ESA Node 24 entry', () => {
     expect((await handleEsaRequest(request('/api/part-duration'))).status).toBe(400);
     expect((await handleEsaRequest(request('/api/part-duration?bvid=abc'))).status).toBe(400);
   });
+
+  it('routes /api/ticket and issues a visit ticket', async () => {
+    const res = await handleEsaRequest(request('/api/ticket'));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie')).toContain('fav_ticket=');
+    expect(await res.json()).toMatchObject({ ok: true, reused: false, remainingRuns: 5 });
+  });
+
+  it('rejects valid input without a ticket (403) before any upstream call', async () => {
+    for (const path of ['/api/folders?mid=1', '/api/media-page?mediaId=1&pn=1', '/api/part-duration?bvid=BV1TG411W7yx']) {
+      const res = await handleEsaRequest(request(path));
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: { stage: 'auth', code: 'missing-ticket' } });
+    }
+  });
+
+  it('honours RATE_LIMIT_SECRET from the platform env', async () => {
+    const issued = await handleEsaRequest(request('/api/ticket'), { RATE_LIMIT_SECRET: 'esa-secret' });
+    const cookie = issued.headers.get('set-cookie').split(';')[0];
+    const withEnv = await handleEsaRequest(request('/api/folders', { headers: { cookie } }), {
+      RATE_LIMIT_SECRET: 'esa-secret',
+    });
+    // mid is missing -> 400 proves input validation, not a ticket failure.
+    expect(withEnv.status).toBe(400);
+    const wrong = await handleEsaRequest(request('/api/folders?mid=1', { headers: { cookie } }));
+    expect(wrong.status).toBe(403);
+  });
+
+  it('default fetch passes the platform env as the third argument', async () => {
+    const res = await esa.fetch(request('/api/ticket'), {}, { RATE_LIMIT_SECRET: 'x' });
+    expect(res.status).toBe(200);
+  });
 });

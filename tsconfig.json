@@ -21,6 +21,7 @@
     "server",
     "cloud-functions",
     "esa",
+    "cloudflare",
     "tests",
     "vite.config.ts",
     "vitest.config.ts"
