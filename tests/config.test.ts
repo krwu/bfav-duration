@@ -118,6 +118,7 @@ describe('Git-based one-click deploy configuration', () => {
     expect(cfg.main).toBe('./cloudflare/index.js');
     expect(cfg.compatibility_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(cfg.compatibility_flags).toBeUndefined();
+    expect(cfg.previews).toEqual({});
     const assets = cfg.assets as {
       directory?: string;
       binding?: string;
