@@ -85,6 +85,25 @@ describe('one-click deploy button (Gitee-hosted repository)', () => {
     expect(readme).toContain('./esa/index.js');
   });
 
+  it('documents Cloudflare Workers deployment without platform-specific npm packages', () => {
+    expect(readme).toContain('Cloudflare Workers');
+    expect(readme).toContain('wrangler.jsonc');
+    expect(readme).toContain('./cloudflare/index.js');
+    expect(readme).toContain('npx wrangler deploy');
+    expect(readme).toContain('Workers Builds');
+  });
+
+  it('documents the visit ticket and run-based rate limit', () => {
+    expect(readme).toContain('/api/ticket');
+    expect(readme).toContain('fav_ticket');
+    expect(readme).toContain('10 分钟内最多 5 次');
+    expect(readme).toContain('RATE_LIMIT_SECRET');
+  });
+
+  it('no longer mentions the removed /api/summary as a live endpoint', () => {
+    expect(readme).toContain('/api/summary` 已移除');
+  });
+
   it('declares the MIT license and links to LICENSE', () => {
     expect(readme).toContain('MIT');
     expect(readme).toContain('LICENSE');

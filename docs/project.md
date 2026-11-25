@@ -1,6 +1,7 @@
 # fav-duration —— B 站收藏夹视频时长统计（技术方案与实施记录）
 
 > 状态：**方案定稿，进入实施**
+> **Phase 12 更新**：一次性 `/api/summary`（含 `server/summary-service.js`、`cloud-functions/api/summary.js`、前端 `getSummary`）已**移除**；新增 `GET /api/ticket` 访问凭据与按统计次数限频（`server/ticket.js`、`server/rate-limit.js`）；新增 Cloudflare Workers 适配（`wrangler.jsonc`、`cloudflare/index.js`）。下文 §1–§11 为历史实施记录，凡提到 `/api/summary` / `computeSummary` 处均以本条与 §13 为准。
 > 目标平台：Tencent EdgeOne Makers 与阿里云 ESA 函数和 Pages（全栈、移动布局优先 SPA，Node.js 24.18.0）
 > 接口契约：见本文 §2；接口样本（已脱敏为 fake 值）见 `tests/fixtures/`
 > 平台约束参考：EdgeOne Makers 官方文档与技能包；阿里云 ESA 函数和 Pages 文档
@@ -483,3 +484,35 @@ Makers request path: https://fav-duration-vaal97es.edgeone.cool/api/summary?medi
 | `mediaId=abc` / 缺参 / `mid=abc` | 400 结构化错误 |
 
 **验证状态**：线上浏览器端访问已由用户确认成功（收藏夹列表可拉取）。`curl` 直连预览域名返回 401 `X-EOP-MSG: wrong token` 属技能包已记录的预期行为（网关需要浏览器校验 `eo_token`），非应用故障。功能正确性由 250 项离线测试 + 上述真实 B 站接口端到端冒烟 + 线上浏览器确认共同确认。
+
+
+---
+
+## 13. Phase 12：Cloudflare Workers、移除 `/api/summary`、访问凭据与限频
+
+### 13.1 变更
+
+| 项 | 内容 |
+|---|---|
+| 移除 `/api/summary` | 删除 `cloud-functions/api/summary.js`、`server/summary-service.js`、`handleSummary`、`parseAllParts`、前端 `getSummary`。三端对 `/api/summary` 一律 404。黄金用例（29 条 / `02:04:07`、多 P `02:00:58`）迁移为 `collectSummary` → handlers → `createBiliClient` 的全链路离线测试 |
+| Cloudflare Workers | `wrangler.jsonc`（Static Assets + `run_worker_first: ["/api/*"]` + `ASSETS` 绑定）+ `cloudflare/index.js`（`fetch(request, env, ctx)`，`localSessionOnly: true`、`retries: 1`、`timeoutMs: 15000`）。`shared/` 与 `server/` 仅用标准 Web API，无需 `nodejs_compat`；项目不引入任何平台专用 npm 依赖 |
+| 访问凭据 | `GET /api/ticket` 写入 `fav_ticket`（HMAC-SHA256 签名，`HttpOnly; SameSite=Lax; Path=/api`，会话 Cookie，有效 30 分钟）；已有有效凭据时直接复用，刷新页面不重置计数 |
+| 限频 | **按统计次数**：`/api/media-page?pn=1` 开始一次统计并计 1 次，10 分钟内最多 5 次；`pn>1` 与 `/api/part-duration` 必须有进行中的统计（否则 403），不额外计次。`/api/folders`：10 秒 4 次 / 10 分钟 15 次。同 IP：10 分钟 5 张新凭据、10 次统计，10 秒突发 80 次 |
+| 状态存放 | 签名 Cookie + 实例内存，按「时间戳多重集取较大计数」合并；无 KV / 数据库。可选环境变量 `RATE_LIMIT_SECRET` |
+| 前端 | `acquireTicket()`，请求带 `credentials: 'same-origin'`，凭据缺失 / 过期（403 `auth`）时自动补领并重试一次，429 不重试；多 P 并发 3、抖动 150~300ms，翻页间隔 100~200ms |
+
+### 13.2 接口矩阵
+
+| 接口 | EdgeOne | ESA | Cloudflare |
+|---|---|---|---|
+| `/api/ticket` | `cloud-functions/api/ticket.js` | `esa/index.js` | `cloudflare/index.js` |
+| `/api/folders` | `cloud-functions/api/folders.js` | `esa/index.js` | `cloudflare/index.js` |
+| `/api/media-page` | `cloud-functions/api/media-page.js` | `esa/index.js` | `cloudflare/index.js` |
+| `/api/part-duration` | `cloud-functions/api/part-duration.js` | `esa/index.js` | `cloudflare/index.js` |
+| `/api/summary` | 已删除 | 404 | 404 |
+
+### 13.3 已知取舍
+
+- 单次统计的多 P 查询上限 500 次；`maxMedias` 为 2000 时极端情况下超出部分的多 P 视频会被标记为「跳过」。
+- 限频是尽力而为：清除 Cookie 可重新领取凭据，但同 IP 的领取与统计次数仍有上限；同一 NAT 下的多人共用 IP 额度。
+- `server/bili-client.js` 的 `fetchAllMediaPages` 已无生产调用方，仅保留其单元测试。
