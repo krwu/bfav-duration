@@ -1,4 +1,4 @@
-import type { Folder, Summary } from './reducer';
+import type { Folder } from './reducer';
 import { SESSION_HEADER } from '../shared/session.js';
 
 interface ApiErrorBody {
@@ -78,24 +78,6 @@ export async function getFolders(
     folders: Array.isArray(body.folders) ? body.folders : [],
     session: typeof body.session === 'string' ? body.session : null,
   };
-}
-
-export interface SummaryParams {
-  mediaId: number;
-  allParts: boolean;
-  mid?: number | null;
-}
-
-export async function getSummary(
-  params: SummaryParams,
-  fetchImpl: typeof fetch = fetch,
-): Promise<Summary> {
-  const query = new URLSearchParams({
-    mediaId: String(params.mediaId),
-    allParts: params.allParts ? '1' : '0',
-  });
-  if (params.mid) query.set('mid', String(params.mid));
-  return (await request(`/api/summary?${query.toString()}`, fetchImpl)) as Summary;
 }
 
 export interface MediaPage {

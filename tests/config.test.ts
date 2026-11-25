@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ROOT = process.cwd();
@@ -100,16 +100,12 @@ describe('Git-based one-click deploy configuration', () => {
     expect(source).toContain('timeoutMs: 8000');
   });
 
-  it('cloud function maxDuration covers the orchestrator deadline', async () => {
+  it('edgeone.json keeps the top-level cloud function maxDuration', () => {
     const cfg = readJson('edgeone.json');
     // `cloudFunctions.nodejs.maxDuration` is deprecated by CLI 1.7.2;
     // the top-level field is the current form.
     const cloudFunctions = cfg.cloudFunctions as { maxDuration?: number };
-    const maxDurationMs = (cloudFunctions.maxDuration ?? 0) * 1000;
-    // Platform default is only 30s — a large folder would be killed mid-run.
     expect(cloudFunctions.maxDuration).toBe(120);
-    const { SERVICE_LIMITS } = await import('../server/summary-service.js');
-    expect(SERVICE_LIMITS.deadlineMs).toBeLessThan(maxDurationMs);
   });
 });
 
@@ -124,8 +120,13 @@ describe('Phase 5 — Cloud Function file-structure contract', () => {
     }
   });
 
-  it('folders.js, summary.js, media-page.js and part-duration.js export onRequestGet', () => {
-    for (const name of ['folders.js', 'summary.js', 'media-page.js', 'part-duration.js']) {
+  it('the removed /api/summary function stays removed', () => {
+    expect(readdirSync(dir)).not.toContain('summary.js');
+    expect(existsSync(join(ROOT, 'server/summary-service.js'))).toBe(false);
+  });
+
+  it('folders.js, media-page.js and part-duration.js export onRequestGet', () => {
+    for (const name of ['folders.js', 'media-page.js', 'part-duration.js']) {
       const source = read(`cloud-functions/api/${name}`);
       expect(source).toContain('export async function onRequestGet');
       expect(source).toContain('handle');

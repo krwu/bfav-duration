@@ -1,6 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 import { collectSummary, COLLECT_LIMITS } from '../../src/collect-summary';
-import { SERVICE_LIMITS } from '../../server/summary-service.js';
 import { SESSION_HEADER } from '../../shared/session.js';
 
 const jsonResponse = (body: unknown, status = 200) =>
@@ -28,10 +27,10 @@ function pageBody(overrides: Record<string, unknown> = {}) {
 }
 
 describe('COLLECT_LIMITS', () => {
-  it('matches the server orchestrator caps used by /api/summary', () => {
-    expect(COLLECT_LIMITS.maxPages).toBe(SERVICE_LIMITS.maxPages);
-    expect(COLLECT_LIMITS.maxMedias).toBe(SERVICE_LIMITS.maxMedias);
-    expect(COLLECT_LIMITS.concurrency).toBe(SERVICE_LIMITS.concurrency);
+  it('caps pagination and part-lookup concurrency', () => {
+    expect(COLLECT_LIMITS.maxPages).toBe(60);
+    expect(COLLECT_LIMITS.maxMedias).toBe(2000);
+    expect(COLLECT_LIMITS.concurrency).toBe(5);
   });
 });
 

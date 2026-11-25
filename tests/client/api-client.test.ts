@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { getFolders, getSummary, getMediaPage, getPartDuration, normalizeError } from '../../src/api';
+import { getFolders, getMediaPage, getPartDuration, normalizeError } from '../../src/api';
 import { SESSION_HEADER } from '../../shared/session.js';
 
 const jsonResponse = (body: unknown, status = 200) =>
@@ -71,37 +71,6 @@ describe('getFolders', () => {
       throw new Error('Failed to fetch');
     });
     await expect(getFolders(1, fetchImpl as unknown as typeof fetch)).rejects.toThrow('网络');
-  });
-});
-
-describe('getSummary', () => {
-  const summary = { ok: true, videoCount: 29, durationText: '02:04:07' };
-
-  it('encodes mediaId/allParts/mid into the query', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(summary));
-    await getSummary({ mediaId: 900000001, allParts: false, mid: 100000001 }, fetchImpl as unknown as typeof fetch);
-    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=900000001&allParts=0&mid=100000001', {
-      headers: {},
-    });
-  });
-
-  it('omits mid when not provided', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(summary));
-    await getSummary({ mediaId: 1, allParts: true }, fetchImpl as unknown as typeof fetch);
-    expect(fetchImpl).toHaveBeenCalledWith('/api/summary?mediaId=1&allParts=1', { headers: {} });
-  });
-
-  it('returns the summary payload', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(summary));
-    const result = await getSummary({ mediaId: 1, allParts: false }, fetchImpl as unknown as typeof fetch);
-    expect(result).toMatchObject({ ok: true, videoCount: 29, durationText: '02:04:07' });
-  });
-
-  it('throws a friendly message on upstream failure', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse({ error: { stage: 'media', code: -404, message: 'x' } }, 502));
-    await expect(
-      getSummary({ mediaId: 1, allParts: false }, fetchImpl as unknown as typeof fetch),
-    ).rejects.toThrow('私密');
   });
 });
 

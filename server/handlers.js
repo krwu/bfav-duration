@@ -1,11 +1,10 @@
 import { createBiliClient, BiliApiError } from './bili-client.js';
-import { computeSummary } from './summary-service.js';
-import { parsePositiveId, parseAllParts, parseBvid } from '../shared/validate.js';
+import { parsePositiveId, parseBvid } from '../shared/validate.js';
 import { buildCookie } from '../shared/fingerprint.js';
 import { encodeSession, decodeSession, SESSION_HEADER } from '../shared/session.js';
 
 // Re-exported so existing callers/tests keep the same import surface.
-export { parsePositiveId, parseAllParts, parseBvid, SESSION_HEADER };
+export { parsePositiveId, parseBvid, SESSION_HEADER };
 
 /** @param {unknown} body @param {number} [status] */
 export function jsonResponse(body, status = 200) {
@@ -155,28 +154,6 @@ export async function handlePartDuration(request, deps = {}) {
     const cookie = await resolveCookie(request, mid, deps);
     const duration = await client.fetchFirstPartDuration(bvid, cookie);
     return jsonResponse(withSession({ ok: true, bvid, duration }, cookie));
-  } catch (error) {
-    return upstreamResponse(error);
-  }
-}
-
-/**
- * GET /api/summary?mediaId=<id>&allParts=0|1&mid=<optional>
- * @param {Request} request
- * @param {{client?: ReturnType<typeof createBiliClient>, computeSummary?: typeof computeSummary}} [deps]
- */
-export async function handleSummary(request, deps = {}) {
-  const url = new URL(request.url);
-  const mediaId = parsePositiveId(url.searchParams.get('mediaId'));
-  if (mediaId === null) return errorResponse(400, 'input', 'mediaId 必须是正整数');
-  const mid = parsePositiveId(url.searchParams.get('mid'));
-  const allParts = parseAllParts(url.searchParams.get('allParts'));
-
-  try {
-    const client = makeClient(deps);
-    const summarize = deps.computeSummary ?? computeSummary;
-    const summary = await summarize({ mediaId, allParts, mid }, { client });
-    return jsonResponse(summary);
   } catch (error) {
     return upstreamResponse(error);
   }

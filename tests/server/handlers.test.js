@@ -1,9 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   parsePositiveId,
-  parseAllParts,
   handleFolders,
-  handleSummary,
   handleMediaPage,
   handlePartDuration,
   SESSION_HEADER,
@@ -11,7 +9,6 @@ import {
 import { BiliApiError, createBiliClient } from '../../server/bili-client.js';
 import { encodeSession, decodeSession } from '../../shared/session.js';
 import { onRequestGet as foldersOnGet } from '../../cloud-functions/api/folders.js';
-import { onRequestGet as summaryOnGet } from '../../cloud-functions/api/summary.js';
 import { onRequestGet as mediaPageOnGet } from '../../cloud-functions/api/media-page.js';
 import { onRequestGet as partDurationOnGet } from '../../cloud-functions/api/part-duration.js';
 import { readFileSync } from 'node:fs';
@@ -57,16 +54,6 @@ describe('parsePositiveId', () => {
       expect(parsePositiveId(value)).toBeNull();
     },
   );
-});
-
-describe('parseAllParts', () => {
-  it.each(['1', 'true', 'TRUE', 'yes', 'on'])('treats %s as true', (value) => {
-    expect(parseAllParts(value)).toBe(true);
-  });
-
-  it.each([null, '', '0', 'false', 'no', 'random'])('treats %s as false', (value) => {
-    expect(parseAllParts(value)).toBe(false);
-  });
 });
 
 describe('handleFolders', () => {
@@ -158,56 +145,6 @@ describe('handleFolders', () => {
     const res = await handleFolders(request('/api/folders?mid=1'), { client });
     expect(res.status).toBe(500);
     await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'internal' } });
-  });
-});
-
-describe('handleSummary', () => {
-  it('rejects a missing / invalid mediaId with 400', async () => {
-    expect((await handleSummary(request('/api/summary'))).status).toBe(400);
-    expect((await handleSummary(request('/api/summary?mediaId=abc'))).status).toBe(400);
-  });
-
-  it('passes parsed input to the orchestrator and returns its result', async () => {
-    const computeSummary = vi.fn(async () => ({
-      ok: true,
-      videoCount: 29,
-      durationText: '02:04:07',
-    }));
-    const res = await handleSummary(
-      request('/api/summary?mediaId=900000001&allParts=1&mid=100000001'),
-      { client: fakeFoldersClient(), computeSummary },
-    );
-    expect(res.status).toBe(200);
-    expect(res.headers.get('cache-control')).toBe('no-store');
-    expect(await res.json()).toMatchObject({ ok: true, videoCount: 29, durationText: '02:04:07' });
-    expect(computeSummary).toHaveBeenCalledWith(
-      { mediaId: 900000001, allParts: true, mid: 100000001 },
-      expect.objectContaining({ client: expect.any(Object) }),
-    );
-  });
-
-  it('defaults allParts to false and mid to null', async () => {
-    const computeSummary = vi.fn(async () => ({ ok: true }));
-    await handleSummary(request('/api/summary?mediaId=900000001'), {
-      client: fakeFoldersClient(),
-      computeSummary,
-    });
-    expect(computeSummary).toHaveBeenCalledWith(
-      { mediaId: 900000001, allParts: false, mid: null },
-      expect.anything(),
-    );
-  });
-
-  it('maps an upstream error to 502', async () => {
-    const computeSummary = vi.fn(async () => {
-      throw new BiliApiError('media', -404, '啥都木有');
-    });
-    const res = await handleSummary(request('/api/summary?mediaId=1'), {
-      client: fakeFoldersClient(),
-      computeSummary,
-    });
-    expect(res.status).toBe(502);
-    await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media', code: -404 } });
   });
 });
 
@@ -385,16 +322,6 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
     const res = await foldersOnGet({ request: request('/api/folders?mid=100000001'), deps: { client } });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true, count: 2 });
-  });
-
-  it('/api/summary wrapper forwards the request and returns JSON', async () => {
-    const computeSummary = vi.fn(async () => ({ ok: true, videoCount: 29, durationText: '02:04:07' }));
-    const res = await summaryOnGet({
-      request: request('/api/summary?mediaId=900000001'),
-      deps: { client: fakeFoldersClient(), computeSummary },
-    });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, durationText: '02:04:07' });
   });
 
   it('wrappers reject bad input without any network call', async () => {
