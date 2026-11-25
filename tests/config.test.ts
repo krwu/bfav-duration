@@ -114,7 +114,7 @@ describe('Git-based one-click deploy configuration', () => {
 
   it('wrangler.jsonc serves dist as an SPA and runs the Worker first for /api/*', () => {
     const cfg = readJson('wrangler.jsonc');
-    expect(cfg.name).toBe('fav-duration');
+    expect(cfg.name).toBe('bfav-duration');
     expect(cfg.main).toBe('./cloudflare/index.js');
     expect(cfg.compatibility_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(cfg.compatibility_flags).toBeUndefined();

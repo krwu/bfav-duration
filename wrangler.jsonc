@@ -1,5 +1,5 @@
 {
-  "name": "fav-duration",
+  "name": "bfav-duration",
   "main": "./cloudflare/index.js",
   "compatibility_date": "2026-10-01",
   "assets": {
