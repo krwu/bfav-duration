@@ -84,7 +84,7 @@ EdgeOne 与 ESA 运行时统一为 **Node.js 24.18.0**（`package.json` `engines
 
 ### 阿里云 ESA 函数和 Pages
 
-- 配置：根目录 `esa.jsonc`，`assets.directory` 为 `./dist`，`notFoundStrategy` 为 `singlePageApplication`。
+- 配置：根目录 `esa.jsonc`，`assets.directory` 为 `./dist`，`notFoundStrategy` 为 `singlePageApplication`，`edgeFunctionFirst` 为 `["/api/*"]`（避免未知 `/api/*` 被 SPA 兜底为 `index.html` 并缓存）。
 - 入口：`esa/index.js` 导出 `fetch(request, context, env)`，Node 24 直接加载 ESM，不打包。
 - 只路由 `/api/speed`、`/api/ticket`、`/api/folders`、`/api/media-page`、`/api/part-duration`；`/api/summary` 一律 404。
 - 单次执行限制上游 `fetch` 次数，且约 10 秒无响应会 504。入口使用本地指纹会话、`retries: 0`、`timeoutMs: 8000`。

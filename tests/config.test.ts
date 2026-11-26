@@ -75,7 +75,7 @@ describe('Git-based one-click deploy configuration', () => {
     expect(edgeone.nodeVersion).toBe(engines.node);
   });
 
-  it('esa.jsonc hosts dist as an SPA and points at the Node 24 entry', () => {
+  it('esa.jsonc hosts dist as an SPA, points at the Node 24 entry, and routes /api/* to the function first', () => {
     const cfg = readJson('esa.jsonc');
     expect(cfg.name).toBe('fav-duration');
     expect(cfg.installCommand).toBe('npm install');
@@ -84,6 +84,7 @@ describe('Git-based one-click deploy configuration', () => {
     const assets = cfg.assets as { directory?: string; notFoundStrategy?: string };
     expect(assets.directory).toBe('./dist');
     expect(assets.notFoundStrategy).toBe('singlePageApplication');
+    expect(cfg.edgeFunctionFirst).toEqual(['/api/*']);
     expect(cfg.rewrites).toBeUndefined();
   });
 
