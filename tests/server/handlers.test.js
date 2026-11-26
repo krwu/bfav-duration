@@ -4,6 +4,7 @@ import {
   handleFolders,
   handleMediaPage,
   handlePartDuration,
+  handleSpeed,
   handleTicket,
   SESSION_HEADER,
 } from '../../server/handlers.js';
@@ -19,6 +20,7 @@ import {
 import { encodeSession, decodeSession } from '../../shared/session.js';
 import { onRequestGet as foldersOnGet } from '../../cloud-functions/api/folders.js';
 import { onRequestGet as ticketOnGet } from '../../cloud-functions/api/ticket.js';
+import { onRequestGet as speedOnGet, onRequestOptions as speedOnOptions } from '../../cloud-functions/api/speed.js';
 import { onRequestGet as mediaPageOnGet } from '../../cloud-functions/api/media-page.js';
 import { onRequestGet as partDurationOnGet } from '../../cloud-functions/api/part-duration.js';
 import { readFileSync } from 'node:fs';
@@ -65,6 +67,31 @@ describe('parsePositiveId', () => {
       expect(parsePositiveId(value)).toBeNull();
     },
   );
+});
+
+describe('handleSpeed', () => {
+  it('returns 200 and {"status":"ok"} with CORS for any origin and explicit no-cache', async () => {
+    const res = handleSpeed(new Request('https://example.com/api/speed', { headers: { origin: 'https://other.example' } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    expect(res.headers.get('access-control-allow-methods')).toContain('GET');
+    await expect(res.json()).resolves.toEqual({ status: 'ok' });
+  });
+
+  it('answers an OPTIONS preflight for any origin without requiring a ticket', () => {
+    const res = handleSpeed(new Request('https://example.com/api/speed', { method: 'OPTIONS' }));
+    expect(res.status).toBe(204);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+  });
+
+  it('rejects other methods while still advertising CORS and no-cache', async () => {
+    const res = handleSpeed(new Request('https://example.com/api/speed', { method: 'POST' }));
+    expect(res.status).toBe(405);
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+  });
 });
 
 describe('handleTicket', () => {
@@ -562,6 +589,21 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
     const a = await authed({ payload, headers });
     return { request: request(path, a.headers), deps: a.deps };
   };
+
+  it('/api/speed wrapper returns ok for GET and a CORS preflight for OPTIONS', async () => {
+    const get = await speedOnGet({ request: request('/api/speed') });
+    expect(get.status).toBe(200);
+    expect(get.headers.get('cache-control')).toBe('no-cache');
+    expect(get.headers.get('access-control-allow-origin')).toBe('*');
+    await expect(get.json()).resolves.toEqual({ status: 'ok' });
+
+    const options = await speedOnOptions({
+      request: new Request('https://example.com/api/speed', { method: 'OPTIONS' }),
+    });
+    expect(options.status).toBe(204);
+    expect(options.headers.get('cache-control')).toBe('no-cache');
+    expect(options.headers.get('access-control-allow-origin')).toBe('*');
+  });
 
   it('/api/ticket wrapper issues a ticket', async () => {
     const res = await ticketOnGet({

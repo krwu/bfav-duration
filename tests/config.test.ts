@@ -91,6 +91,7 @@ describe('Git-based one-click deploy configuration', () => {
     const source = read('esa/index.js');
     expect(source).toContain('export default');
     expect(source).toContain('async fetch');
+    expect(source).toContain("path === '/api/speed'");
     expect(source).toContain("path === '/api/folders'");
     expect(source).toContain("path === '/api/media-page'");
     expect(source).toContain("path === '/api/part-duration'");
@@ -104,7 +105,7 @@ describe('Git-based one-click deploy configuration', () => {
     const source = read('cloudflare/index.js');
     expect(source).toContain('export default');
     expect(source).toContain('async fetch(request, env');
-    for (const route of ['/api/ticket', '/api/folders', '/api/media-page', '/api/part-duration']) {
+    for (const route of ['/api/speed', '/api/ticket', '/api/folders', '/api/media-page', '/api/part-duration']) {
       expect(source).toContain(`path === '${route}'`);
     }
     expect(source).not.toContain('/api/summary');
@@ -179,8 +180,8 @@ describe('Phase 5 — Cloud Function file-structure contract', () => {
     expect(existsSync(join(ROOT, 'server/summary-service.js'))).toBe(false);
   });
 
-  it('folders.js, media-page.js, part-duration.js and ticket.js export onRequestGet', () => {
-    for (const name of ['folders.js', 'media-page.js', 'part-duration.js', 'ticket.js']) {
+  it('folders.js, media-page.js, part-duration.js, speed.js and ticket.js export onRequestGet', () => {
+    for (const name of ['folders.js', 'media-page.js', 'part-duration.js', 'speed.js', 'ticket.js']) {
       const source = read(`cloud-functions/api/${name}`);
       expect(source).toContain('export async function onRequestGet');
       expect(source).toContain('handle');

@@ -55,6 +55,17 @@ describe('Cloudflare Workers entry', () => {
     expect(res.headers.get('set-cookie')).toContain('fav_ticket=');
   });
 
+  it('serves /api/speed to any origin with explicit no-cache and no ticket', async () => {
+    const res = await handleCloudflareRequest(request('/api/speed', { headers: { origin: 'https://other.example' } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    await expect(res.json()).resolves.toEqual({ status: 'ok' });
+    const preflight = await handleCloudflareRequest(request('/api/speed', { method: 'OPTIONS' }));
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('cache-control')).toBe('no-cache');
+  });
+
   it('rejects non-GET /api/* with 405 JSON (known or unknown path)', async () => {
     for (const path of ['/api/folders?mid=1', '/api/unknown', '/api', '/api/ticket']) {
       const res = await handleCloudflareRequest(request(path, { method: 'POST' }), { ASSETS: makeAssets() });

@@ -2,6 +2,7 @@ import {
   handleFolders,
   handleMediaPage,
   handlePartDuration,
+  handleSpeed,
   handleTicket,
   jsonResponse,
 } from '../server/handlers.js';
@@ -40,6 +41,7 @@ export async function handleCloudflareRequest(request, env, deps) {
     if (env?.ASSETS && typeof env.ASSETS.fetch === 'function') return env.ASSETS.fetch(request);
     return apiError(404, 'not-found', '未找到资源');
   }
+  if (path === '/api/speed') return handleSpeed(request);
   if (request.method !== 'GET') return apiError(405, 'method', '只支持 GET');
 
   const effective = { ...CF_DEPS, ...deps, env };

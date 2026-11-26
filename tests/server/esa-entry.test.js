@@ -31,6 +31,16 @@ describe('ESA Node 24 entry', () => {
     expect((await handleEsaRequest(request('/api/part-duration?bvid=abc'))).status).toBe(400);
   });
 
+  it('routes /api/speed for any origin with explicit no-cache', async () => {
+    const res = await handleEsaRequest(request('/api/speed', { headers: { origin: 'https://other.example' } }));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-cache');
+    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    await expect(res.json()).resolves.toEqual({ status: 'ok' });
+    const preflight = await handleEsaRequest(request('/api/speed', { method: 'OPTIONS' }));
+    expect(preflight.status).toBe(204);
+  });
+
   it('routes /api/ticket and issues a visit ticket', async () => {
     const res = await handleEsaRequest(request('/api/ticket'));
     expect(res.status).toBe(200);

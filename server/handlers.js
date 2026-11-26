@@ -155,6 +155,34 @@ async function ticketHeaders(request, auth, decision) {
   return { 'set-cookie': serializeTicketCookie(token, { secure: isSecure(request) }) };
 }
 
+const SPEED_HEADERS = Object.freeze({
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, OPTIONS',
+  'access-control-allow-headers': '*',
+  'cache-control': 'no-cache',
+});
+
+/**
+ * GET /api/speed — public latency probe. No ticket, no upstream call.
+ * OPTIONS answers the CORS preflight for any origin.
+ *
+ * @param {Request} request
+ * @returns {Response}
+ */
+export function handleSpeed(request) {
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: SPEED_HEADERS });
+  }
+  if (request.method !== 'GET') {
+    return jsonResponse(
+      { ok: false, error: { stage: 'input', code: 'method', message: '只支持 GET' } },
+      405,
+      SPEED_HEADERS,
+    );
+  }
+  return jsonResponse({ status: 'ok' }, 200, SPEED_HEADERS);
+}
+
 /**
  * GET /api/ticket — issue (or reuse) the visit ticket cookie.
  * Reusing keeps the used quota, so a page refresh never resets the rate limit.

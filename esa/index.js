@@ -2,6 +2,7 @@ import {
   handleFolders,
   handleMediaPage,
   handlePartDuration,
+  handleSpeed,
   handleTicket,
   jsonResponse,
 } from '../server/handlers.js';
@@ -21,6 +22,9 @@ const ESA_DEPS = Object.freeze({
  * @returns {Promise<Response>}
  */
 export async function handleEsaRequest(request, env, deps) {
+  const path = new URL(request.url).pathname.replace(/\/+$/u, '') || '/';
+  if (path === '/api/speed') return handleSpeed(request);
+
   if (request.method !== 'GET') {
     return jsonResponse(
       { ok: false, error: { stage: 'input', code: 'method', message: '只支持 GET' } },
@@ -29,7 +33,6 @@ export async function handleEsaRequest(request, env, deps) {
   }
 
   const effective = { ...ESA_DEPS, ...deps, env };
-  const path = new URL(request.url).pathname.replace(/\/+$/u, '') || '/';
   if (path === '/api/ticket') return handleTicket(request, effective);
   if (path === '/api/folders') return handleFolders(request, effective);
   if (path === '/api/media-page') return handleMediaPage(request, effective);
