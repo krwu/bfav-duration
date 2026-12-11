@@ -7,14 +7,19 @@ import {
   SEC_CH_UA_MOBILE,
   SEC_CH_UA_PLATFORM,
   ACCEPT_LANGUAGE,
+  ANON_TOKEN_COOKIE_KEYS,
   IDENTITY_COOKIE_KEYS,
   parseSetCookie,
+  parseCookieMap,
+  serializeCookieMap,
   genUuid,
   genBuvidFp,
+  genBLsid,
   generateDeviceFingerprint,
   buildCookie,
   buildApiHeaders,
   buildNavHeaders,
+  buildXhrHeaders,
 } from '../../shared/fingerprint.js';
 
 const fixture = JSON.parse(
@@ -45,6 +50,7 @@ describe('HTTP/2 pseudo-headers', () => {
   it.each([
     ['api', () => buildApiHeaders({ cookie: 'buvid3=x' })],
     ['nav', () => buildNavHeaders()],
+    ['xhr', () => buildXhrHeaders({ cookie: 'buvid3=x' })],
     ['pagelist', () => buildApiHeaders({ cookie: 'x', bvid: 'BV1', pagelist: true })],
   ])('%s headers never contain colon-prefixed pseudo-headers', (_name, build) => {
     const headers = build();
@@ -116,8 +122,8 @@ describe('buildApiHeaders', () => {
   });
 });
 
-describe('buildNavHeaders', () => {
-  it('is a document navigation request with the same UA', () => {
+describe('buildNavHeaders / buildXhrHeaders', () => {
+  it('nav is a document navigation request with the same UA', () => {
     const h = buildNavHeaders({ cookie: 'buvid3=x' });
     expect(h['user-agent']).toBe(USER_AGENT);
     expect(h['sec-ch-ua-platform']).toBe('"Linux"');
@@ -125,6 +131,15 @@ describe('buildNavHeaders', () => {
     expect(h['sec-fetch-mode']).toBe('navigate');
     expect(h['sec-fetch-site']).toBe('none');
     expect(h['upgrade-insecure-requests']).toBe('1');
+    expect(h.cookie).toBe('buvid3=x');
+  });
+
+  it('xhr sets www.bilibili.com origin and referer for spi/ticket calls', () => {
+    const h = buildXhrHeaders({ cookie: 'buvid3=x' });
+    expect(h.origin).toBe('https://www.bilibili.com');
+    expect(h.referer).toBe('https://www.bilibili.com/');
+    expect(h['sec-fetch-mode']).toBe('cors');
+    expect(h['sec-fetch-site']).toBe('same-site');
     expect(h.cookie).toBe('buvid3=x');
   });
 });
@@ -193,6 +208,12 @@ describe('device fingerprint generation (deterministic)', () => {
     expect(genUuid(rng)).not.toBe(genUuid(fixedRng));
   });
 
+  it('genBLsid formats 8 uppercase hex chars + "_" + millisecond timestamp hex', () => {
+    const a = genBLsid(1700000000123, fixedRng);
+    expect(a).toBe(genBLsid(1700000000123, fixedRng));
+    expect(a).toBe(`88888888_${(1700000000123).toString(16).toUpperCase()}`);
+  });
+
   it('generateDeviceFingerprint returns all four locally generated fields', () => {
     const fp = generateDeviceFingerprint(fixedRng);
     expect(Object.keys(fp).sort()).toEqual(['_uuid', 'buvid3', 'buvid4', 'buvid_fp']);
@@ -200,41 +221,78 @@ describe('device fingerprint generation (deterministic)', () => {
   });
 });
 
+describe('parseCookieMap / serializeCookieMap', () => {
+  it('round-trips anonymous cookies while filtering out identity keys', () => {
+    const map = parseCookieMap('buvid3=A; SESSDATA=secret; bili_ticket=T; b_lsid=L; sid=S');
+    expect(map.buvid3).toBe('A');
+    expect(map.bili_ticket).toBe('T');
+    const serialized = serializeCookieMap(map);
+    expect(serialized).toContain('buvid3=A');
+    expect(serialized).toContain('bili_ticket=T');
+    expect(serialized).toContain('b_lsid=L');
+    expect(serialized).not.toContain('SESSDATA');
+    expect(serialized).not.toMatch(/(?:^|;\s*)sid=/i);
+  });
+});
+
 describe('buildCookie', () => {
-  it('merges harvested buvid3/b_nut with locally generated fingerprints in a fixed order', () => {
+  it('merges harvested buvid3/b_nut/bili_ticket with locally generated fingerprints', () => {
     const cookie = buildCookie(
-      { buvid3: 'HARVESTED', b_nut: '1700000000' },
-      { now: 1700000000, rng: fixedRng },
+      {
+        buvid3: 'HARVESTED',
+        b_nut: '1700000000',
+        bili_ticket: 'TICKET_VAL',
+        bili_ticket_expires: '1700259200',
+      },
+      { now: 1700000000, nowMs: 1700000000123, rng: fixedRng },
     );
     expect(cookie.startsWith('buvid3=HARVESTED; b_nut=1700000000; buvid4=')).toBe(true);
     expect(cookie).toContain('; _uuid=');
     expect(cookie).toContain('; buvid_fp=');
-    expect(cookie.split('; ')).toHaveLength(5);
+    expect(cookie).toContain('; b_lsid=88888888_');
+    expect(cookie).toContain('; bili_ticket=TICKET_VAL');
+    expect(cookie).toContain('; bili_ticket_expires=1700259200');
+    expect(cookie.split('; ')).toHaveLength(8);
+  });
+
+  it('omits bili_ticket fields when not harvested', () => {
+    const cookie = buildCookie(
+      { buvid3: 'HARVESTED', b_nut: '1700000000' },
+      { now: 1700000000, rng: fixedRng },
+    );
+    expect(cookie.split('; ')).toHaveLength(6);
+    expect(cookie).not.toContain('bili_ticket=');
   });
 
   it('is fully deterministic with injected rng/now', () => {
-    const args = [{ buvid3: 'X' }, { now: 1000, rng: fixedRng }] as const;
+    const args = [{ buvid3: 'X' }, { now: 1000, nowMs: 1000123, rng: fixedRng }] as const;
     expect(buildCookie(...args)).toBe(buildCookie(...args));
   });
 
-  it('strips every identity cookie even when present in harvested values', () => {
+  it('strips every identity cookie while preserving anonymous anti-risk tokens', () => {
     const cookie = buildCookie(
       {
         SESSDATA: 'leak',
         bili_jct: 'leak',
         DedeUserID: '123',
         DedeUserID__ckMd5: 'leak',
-        bili_ticket: 'leak',
         sid: 'leak',
-        b_lsid: 'leak',
+        bili_ticket: 'anon-ticket',
+        bili_ticket_expires: '1700259200',
+        b_lsid: 'ANON_LSID',
         buvid3: 'OK',
       },
       { now: 1, rng: fixedRng },
     );
     for (const key of IDENTITY_COOKIE_KEYS) {
-      expect(cookie.toLowerCase()).not.toContain(`${key}=`);
+      expect(cookie).not.toMatch(new RegExp(`(?:^|;\\s*)${key}=`, 'i'));
+    }
+    for (const key of ANON_TOKEN_COOKIE_KEYS) {
+      expect(cookie).toContain(`${key}=`);
     }
     expect(cookie).toContain('buvid3=OK');
+    expect(cookie).toContain('bili_ticket=anon-ticket');
+    expect(cookie).toContain('b_lsid=ANON_LSID');
   });
 
   it('falls back to a locally generated buvid3 when none was harvested', () => {

@@ -1,10 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { encodeSession, decodeSession, SESSION_MAX_CHARS } from '../../shared/session.js';
 
-const COOKIE = 'buvid3=X; b_nut=1; buvid4=Y; _uuid=Z; buvid_fp=W';
+const COOKIE = 'buvid3=X; b_nut=1; buvid4=Y; _uuid=Z; buvid_fp=W; b_lsid=L; bili_ticket=T; bili_ticket_expires=999';
 
 describe('encodeSession / decodeSession', () => {
-  it('round-trips an anonymous cookie', () => {
+  it('round-trips an anonymous cookie including bili_ticket and b_lsid', () => {
     const token = encodeSession(COOKIE);
     expect(token).toMatch(/^[A-Za-z0-9_-]+$/);
     expect(token).not.toContain('+');
@@ -24,6 +24,7 @@ describe('encodeSession / decodeSession', () => {
     expect(encodeSession(`${COOKIE}; SESSDATA=secret`)).toBeNull();
     expect(encodeSession('bili_jct=abc')).toBeNull();
     expect(encodeSession('DedeUserID=1')).toBeNull();
+    expect(encodeSession('sid=abc')).toBeNull();
   });
 
   it('rejects missing, illegal, oversized, and identity-bearing tokens', () => {

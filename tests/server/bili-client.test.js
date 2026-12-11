@@ -85,7 +85,7 @@ describe('bootstrap — anonymous device cookie from the first B站 request', ()
     const { client } = clientWith([new Response('<html></html>')]);
     const cookie = await client.bootstrap(null);
     expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
+    expect(cookie.split('; ')).toHaveLength(6);
   });
 
   it('falls back to get("set-cookie") when getSetCookie is unavailable', async () => {
@@ -118,7 +118,7 @@ describe('bootstrap — anonymous device cookie from the first B站 request', ()
     const { client, calls } = clientWith([new Response('', { status: 403 })]);
     const cookie = await client.bootstrap(null);
     expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
+    expect(cookie.split('; ')).toHaveLength(6);
     expect(calls).toHaveLength(1);
   });
 
@@ -144,7 +144,7 @@ describe('bootstrap — anonymous device cookie from the first B站 request', ()
     const { client, calls } = clientWith([new Error('ECONNRESET')]);
     const cookie = await client.bootstrap(100000001);
     expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
+    expect(cookie.split('; ')).toHaveLength(6);
     expect(calls).toHaveLength(1);
     // A safe diagnostic (no cookies/credentials) must be emitted for the log.
     expect(spy).toHaveBeenCalledWith(
