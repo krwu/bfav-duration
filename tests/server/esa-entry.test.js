@@ -1,5 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import esa, { handleEsaRequest } from '../../esa/index.js';
+import { createRiskBreaker, RISK_MESSAGE } from '../../server/risk-breaker.js';
+import { createRateLimiter } from '../../server/rate-limit.js';
+import { createAnonSessionCache } from '../../server/anon-session.js';
+import { createBiliClient } from '../../server/bili-client.js';
+import { NOW } from './helpers.js';
 
 vi.spyOn(console, 'error').mockImplementation(() => {});
 
@@ -71,5 +76,42 @@ describe('ESA Node 24 entry', () => {
   it('default fetch passes the platform env as the third argument', async () => {
     const res = await esa.fetch(request('/api/ticket'), {}, { RATE_LIMIT_SECRET: 'x' });
     expect(res.status).toBe(200);
+  });
+
+  it('uses EdgeKV / RISK_KV when configured and falls back to instance memory otherwise', async () => {
+    const store = new Map();
+    const kv = {
+      get: vi.fn(async (key) => store.get(key) ?? null),
+      put: vi.fn(async (key, val) => {
+        store.set(key, val);
+      }),
+    };
+    const env = { RATE_LIMIT_SECRET: 'esa-kv', RISK_KV: kv };
+    const fetchImpl = vi.fn(async () => new Response('', { status: 412 }));
+    const deps = {
+      client: createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 }),
+      rateLimiter: createRateLimiter(),
+      anonSessionCache: createAnonSessionCache(),
+      now: () => NOW,
+    };
+
+    const ticket = await handleEsaRequest(request('/api/ticket'), env, deps);
+    const cookie = ticket.headers.get('set-cookie').split(';')[0];
+
+    const blocked = await handleEsaRequest(
+      request('/api/media-page?mediaId=1&pn=1', { headers: { cookie, 'x-fav-session': 'YnV2aWQzPVg' } }),
+      env,
+      deps,
+    );
+    expect(blocked.status).toBe(503);
+    await expect(blocked.json()).resolves.toMatchObject({
+      ok: false,
+      error: { stage: 'risk-control', message: RISK_MESSAGE },
+    });
+    expect(kv.put).toHaveBeenCalledTimes(1);
+
+    // Without KV, a fresh isolated riskBreaker stays unaffected.
+    const isolated = await handleEsaRequest(request('/api/ticket'), {}, { riskBreaker: createRiskBreaker() });
+    expect((await isolated.json()).riskBlocked).toBe(false);
   });
 });

@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import worker, { CF_DEPS, handleCloudflareRequest } from '../../cloudflare/index.js';
 import { createBiliClient } from '../../server/bili-client.js';
 import { createRateLimiter } from '../../server/rate-limit.js';
+import { createRiskBreaker, RISK_MESSAGE } from '../../server/risk-breaker.js';
+import { createAnonSessionCache } from '../../server/anon-session.js';
 import { NOW, cookieFrom, fixedBytes } from './helpers.js';
 
 vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -36,7 +38,15 @@ function biliEnvironment() {
     });
   });
   const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0, now: () => NOW, rng: () => 0.5 });
-  const deps = { client, now: () => NOW, rng: () => 0.5, rateLimiter: createRateLimiter(), randomBytes: fixedBytes };
+  const deps = {
+    client,
+    now: () => NOW,
+    rng: () => 0.5,
+    rateLimiter: createRateLimiter(),
+    riskBreaker: createRiskBreaker(),
+    anonSessionCache: createAnonSessionCache(),
+    randomBytes: fixedBytes,
+  };
   return { calls, fetchImpl, deps };
 }
 
@@ -45,7 +55,7 @@ const makeAssets = () => ({ fetch: vi.fn(async () => new Response('<html>spa</ht
 describe('Cloudflare Workers entry', () => {
   it('exposes a fetch handler and a frozen request policy', () => {
     expect(typeof worker.fetch).toBe('function');
-    expect(CF_DEPS).toEqual({ localSessionOnly: true, retries: 1, timeoutMs: 15000 });
+    expect(CF_DEPS).toEqual({ retries: 1, timeoutMs: 15000 });
     expect(Object.isFrozen(CF_DEPS)).toBe(true);
   });
 
@@ -127,7 +137,7 @@ function createBili() {
 }
 
 describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)', () => {
-  it('ticket -> folders -> media-page -> part-duration, one upstream hop each, no bootstrap', async () => {
+  it('ticket -> folders -> media-page -> part-duration, reusing session token after first bootstrap', async () => {
     const { calls, deps } = biliEnvironment();
     const run = (req) => handleCloudflareRequest(req, {}, deps);
 
@@ -135,7 +145,7 @@ describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)
     expect(ticket.status).toBe(200);
     let cookie = cookieFrom(ticket);
 
-    const folders = await run(withCookie('/api/folders?mid=100000001', cookie));
+    const folders = await run(request('/api/folders?mid=100000001', { headers: { cookie, 'x-fav-session': 'YnV2aWQzPVg' } }));
     expect(folders.status).toBe(200);
     const foldersBody = await folders.json();
     expect(foldersBody.folders).toHaveLength(foldersSample.data.list.length);
@@ -143,38 +153,74 @@ describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)
     expect(typeof foldersBody.session).toBe('string');
     cookie = cookieFrom(folders);
 
-    const page = await run(withCookie('/api/media-page?mediaId=900000001&pn=1&mid=100000001', cookie));
+    const page = await run(
+      request('/api/media-page?mediaId=900000001&pn=1&mid=100000001', {
+        headers: { cookie, 'x-fav-session': foldersBody.session },
+      }),
+    );
     expect(page.status).toBe(200);
     const pageBody = await page.json();
     expect(pageBody.medias).toHaveLength(mediaSample.data.medias.length);
     expect(pageBody.hasMore).toBe(false);
     cookie = cookieFrom(page);
 
-    const part = await run(withCookie('/api/part-duration?bvid=BV1TG411W7yx', cookie));
+    const part = await run(
+      request('/api/part-duration?bvid=BV1TG411W7yx', {
+        headers: { cookie, 'x-fav-session': pageBody.session },
+      }),
+    );
     expect(part.status).toBe(200);
     expect(await part.json()).toMatchObject({ ok: true, bvid: 'BV1TG411W7yx', duration: pagelistSample.data[0].duration });
 
     expect(calls).toHaveLength(3);
-    expect(calls.some((url) => url.startsWith('https://space.bilibili.com'))).toBe(false);
   });
 
-  it('forwards Bilibili business errors as 502 and still counts the statistic', async () => {
-    const { deps } = biliEnvironment();
-    const failing = createBiliClient({
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ code: -352, message: '风控', ttl: 1, data: null }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
+  it('trips global Cache API cooldown on -352 and returns 503 for subsequent users', async () => {
+    const cacheMap = new Map();
+    vi.stubGlobal('caches', {
+      default: {
+        match: vi.fn(async (url) => {
+          const r = cacheMap.get(url);
+          return r ? r.clone() : undefined;
         }),
-      timeoutMs: 0,
-      retries: 0,
+        put: vi.fn(async (url, res) => {
+          cacheMap.set(url, res);
+        }),
+      },
     });
-    const run = (req) => handleCloudflareRequest(req, {}, { ...deps, client: failing });
-    const cookie = cookieFrom(await run(request('/api/ticket')));
-    const res = await run(withCookie('/api/media-page?mediaId=1&pn=1', cookie));
-    expect(res.status).toBe(502);
-    expect(await res.json()).toMatchObject({ ok: false, error: { stage: 'media', code: -352 } });
-    expect(cookieFrom(res)).toContain('fav_ticket=');
+    try {
+      const { deps } = biliEnvironment();
+      const failing = createBiliClient({
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ code: -352, message: '风控', ttl: 1, data: null }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        timeoutMs: 0,
+        retries: 0,
+      });
+      const { riskBreaker: _ignored, ...depsWithoutBreaker } = deps;
+      const run = (req) =>
+        handleCloudflareRequest(req, {}, { ...depsWithoutBreaker, client: failing });
+      const cookie = cookieFrom(await run(request('/api/ticket')));
+      const res = await run(
+        request('/api/media-page?mediaId=1&pn=1', {
+          headers: { cookie, 'x-fav-session': 'YnV2aWQzPVg' },
+        }),
+      );
+      expect(res.status).toBe(503);
+      await expect(res.json()).resolves.toMatchObject({
+        ok: false,
+        error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_MESSAGE },
+      });
+      expect(cookieFrom(res)).toContain('fav_ticket=');
+      expect(cacheMap.size).toBe(1);
+
+      const ticketRes = await run(request('/api/ticket'));
+      expect(await ticketRes.json()).toMatchObject({ riskBlocked: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('enforces the 5-statistics-per-10-minutes limit with a JSON 429', async () => {

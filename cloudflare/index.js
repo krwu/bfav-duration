@@ -6,18 +6,41 @@ import {
   handleTicket,
   jsonResponse,
 } from '../server/handlers.js';
+import {
+  createCacheApiBreakerStore,
+  createRiskBreaker,
+  defaultRiskBreaker,
+} from '../server/risk-breaker.js';
 
 /**
- * Cloudflare Workers policy: skip the space.bilibili.com bootstrap from global
- * edge IPs (they are routinely challenged), allow one retry for cross-region
- * blips, and keep every request to a single upstream hop so it stays far below
- * the Free plan's 50 subrequests / 10ms CPU limits.
+ * Cloudflare Workers policy: full upstream bootstrap with instance session
+ * cache, 1 retry for cross-region network/5xx blips (0 retries on 4xx/risk),
+ * and global 10-minute cooldown backed by Cloudflare Cache API (`caches.default`).
  */
 export const CF_DEPS = Object.freeze({
-  localSessionOnly: true,
   retries: 1,
   timeoutMs: 15000,
 });
+
+/** @type {unknown} */
+let cachedCacheRef = null;
+/** @type {ReturnType<typeof createRiskBreaker>|null} */
+let cachedCfBreaker = null;
+
+function getCfRiskBreaker() {
+  const cacheStorage = /** @type {{default?: {match: Function, put: Function}}|undefined} */ (
+    /** @type {unknown} */ (globalThis.caches)
+  );
+  const cache = cacheStorage?.default;
+  if (!cache || typeof cache.match !== 'function' || typeof cache.put !== 'function') {
+    return defaultRiskBreaker;
+  }
+  if (!cachedCfBreaker || cachedCacheRef !== cache) {
+    cachedCacheRef = cache;
+    cachedCfBreaker = createRiskBreaker({ store: createCacheApiBreakerStore(cache) });
+  }
+  return cachedCfBreaker;
+}
 
 const apiError = (status, code, message) =>
   jsonResponse({ ok: false, error: { stage: 'input', code, message } }, status);
@@ -44,7 +67,7 @@ export async function handleCloudflareRequest(request, env, deps) {
   if (path === '/api/speed') return handleSpeed(request);
   if (request.method !== 'GET') return apiError(405, 'method', '只支持 GET');
 
-  const effective = { ...CF_DEPS, ...deps, env };
+  const effective = { ...CF_DEPS, riskBreaker: getCfRiskBreaker(), ...deps, env };
   if (path === '/api/ticket') return handleTicket(request, effective);
   if (path === '/api/folders') return handleFolders(request, effective);
   if (path === '/api/media-page') return handleMediaPage(request, effective);

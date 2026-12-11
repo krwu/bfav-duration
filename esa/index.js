@@ -6,10 +6,14 @@ import {
   handleTicket,
   jsonResponse,
 } from '../server/handlers.js';
+import { resolveKvRiskBreaker } from '../server/risk-breaker.js';
 
-/** One B站 hop per request: no network bootstrap, no retries, timeout under the ~10s gateway. */
+/**
+ * ESA Functions & Pages policy: full bootstrap with instance session cache,
+ * 0 retries and 8s timeout under the ~10s gateway, plus optional EdgeKV
+ * 10-minute global risk breaker (falling back to instance memory).
+ */
 const ESA_DEPS = Object.freeze({
-  localSessionOnly: true,
   retries: 0,
   timeoutMs: 8000,
 });
@@ -32,7 +36,12 @@ export async function handleEsaRequest(request, env, deps) {
     );
   }
 
-  const effective = { ...ESA_DEPS, ...deps, env };
+  const effective = {
+    ...ESA_DEPS,
+    riskBreaker: resolveKvRiskBreaker(env),
+    ...deps,
+    env,
+  };
   if (path === '/api/ticket') return handleTicket(request, effective);
   if (path === '/api/folders') return handleFolders(request, effective);
   if (path === '/api/media-page') return handleMediaPage(request, effective);

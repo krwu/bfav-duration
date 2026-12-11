@@ -8,7 +8,7 @@
 export const TICKET_COOKIE_NAME = 'fav_ticket';
 /** Zero-config fallback. Set `RATE_LIMIT_SECRET` in production for unforgeable tickets. */
 export const DEFAULT_TICKET_SECRET = 'fav-duration/visit-ticket/default-secret/v1';
-export const TICKET_TTL_MS = 30 * 60 * 1000;
+export const TICKET_TTL_MS = 60 * 60 * 1000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
