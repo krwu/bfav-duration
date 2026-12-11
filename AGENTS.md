@@ -78,7 +78,7 @@ EdgeOne 与 ESA 运行时统一为 **Node.js 24.18.0**（`package.json` `engines
 - 后端：`cloud-functions/api/*.js`，**必须带 `.js` 扩展名**，导出 `onRequestGet`；
   Node.js 24 运行时，可用 `Response.json()`、全局 `fetch`。
 - **不要**用 Edge Functions（V8、无 Node 内置、禁用 `Response.json()`、CPU 200ms）。
-- 无数据库；默认零配置部署（`edgeone makers dev` 无需登录），全局风控熔断支持可选 KV 绑定（`RISK_KV` / `BFAV_KV`），未配置时自动降级到实例内存。
+- 无数据库；默认零配置部署（`edgeone makers dev` 无需登录），全局风控熔断支持可选 KV 绑定（`BFAV_RISK_KV`），未配置时自动降级到实例内存。
 - 云函数墙钟上限 120s。一次性 `/api/summary` 已移除，只提供 `/api/speed`、`/api/ticket`、`/api/folders`、`/api/media-page`、`/api/part-duration`。`/api/speed` 不校验票据、允许任意 Origin，响应 `cache-control: no-cache`。
 - 部署前设置 `PAGES_SOURCE=skills`，CLI 需 ≥ 1.7.0；输出访问 URL 必须保留完整查询串。
 
@@ -87,7 +87,7 @@ EdgeOne 与 ESA 运行时统一为 **Node.js 24.18.0**（`package.json` `engines
 - 配置：根目录 `esa.jsonc`，`assets.directory` 为 `./dist`，`notFoundStrategy` 为 `singlePageApplication`，`edgeFunctionFirst` 为 `["/api/*"]`（避免未知 `/api/*` 被 SPA 兜底为 `index.html` 并缓存）。
 - 入口：`esa/index.js` 导出 `fetch(request, context, env)`，Node 24 直接加载 ESM，不打包。
 - 只路由 `/api/speed`、`/api/ticket`、`/api/folders`、`/api/media-page`、`/api/part-duration`；`/api/summary` 一律 404。
-- 单次执行约 10 秒无响应会 504。入口启用完整上游 bootstrap（`www.bilibili.com` 首页 + `finger/spi` + `GenWebTicket` 并按实例缓存复用）、`retries: 0`、`timeoutMs: 8000`；全局风控熔断支持可选 KV（`RISK_KV` / `BFAV_KV` 或 `EdgeKV` + `ESA_KV_NAMESPACE`），未配置时自动降级到实例内存。
+- 单次执行约 10 秒无响应会 504。入口启用完整上游 bootstrap（`www.bilibili.com` 首页 + `finger/spi` + `GenWebTicket` 并按实例缓存复用）、`retries: 0`、`timeoutMs: 8000`；全局风控熔断支持可选 KV（`BFAV_RISK_KV` 绑定或 `EdgeKV` 命名空间环境变量），未配置时自动降级到实例内存。
 - 页面在浏览器里分页拉取并本地聚合；支持零配置部署。
 
 ### Cloudflare Workers

@@ -4,7 +4,7 @@
  * Pure Web Standard (no `node:*`), compatible with Node 24 (EdgeOne / ESA)
  * and Cloudflare `workerd`:
  *  - Cloudflare Workers uses `caches.default` (Cache API) + L1 isolate memory.
- *  - EdgeOne / ESA uses optional KV bindings (`RISK_KV` / `BFAV_KV` / `EdgeKV`)
+ *  - EdgeOne / ESA uses optional KV (`BFAV_RISK_KV` binding or EdgeKV namespace)
  *    when configured, falling back seamlessly to module-level instance memory.
  */
 
@@ -121,28 +121,31 @@ export function createCacheApiBreakerStore(cache) {
 }
 
 /**
- * Detect an optional KV binding from platform `env` or `globalThis`.
- * Supports EdgeOne / Workers KV (`RISK_KV` / `BFAV_KV`) and ESA `EdgeKV`
- * when `ESA_KV_NAMESPACE` is configured.
+ * Detect an optional KV binding from platform `env`, `process.env`, or `globalThis`.
+ * Uses unified name `BFAV_RISK_KV` across platforms:
+ *  - KV binding object (`env.BFAV_RISK_KV` or `globalThis.BFAV_RISK_KV`) for EdgeOne / Workers;
+ *  - Namespace string (`env.BFAV_RISK_KV` / `process.env.BFAV_RISK_KV` / `globalThis.BFAV_RISK_KV`)
+ *    instantiated via `new EdgeKV({ namespace })` on Aliyun ESA.
  * @param {Record<string, any>|null|undefined} [env]
  */
 export function resolveKvBinding(env) {
-  const candidates = [
-    env && typeof env === 'object' ? env.RISK_KV : null,
-    env && typeof env === 'object' ? env.BFAV_KV : null,
-    globalThis.RISK_KV,
-  ];
+  const envObj = env && typeof env === 'object' ? env : null;
+  const g = /** @type {Record<string, any>} */ (globalThis);
+  const candidates = [envObj?.BFAV_RISK_KV, g.BFAV_RISK_KV];
   for (const candidate of candidates) {
     if (candidate && typeof candidate.get === 'function' && typeof candidate.put === 'function') {
       return candidate;
     }
   }
-  const namespace =
-    (env && typeof env === 'object' && typeof env.ESA_KV_NAMESPACE === 'string' && env.ESA_KV_NAMESPACE) ||
-    (typeof globalThis.ESA_KV_NAMESPACE === 'string' ? globalThis.ESA_KV_NAMESPACE : '');
-  if (namespace && typeof globalThis.EdgeKV === 'function') {
+  const rawNamespace = [
+    envObj?.BFAV_RISK_KV,
+    globalThis.process?.env?.BFAV_RISK_KV,
+    g.BFAV_RISK_KV,
+  ].find((value) => typeof value === 'string' && value.trim());
+  const namespace = typeof rawNamespace === 'string' ? rawNamespace.trim() : '';
+  if (namespace && typeof g.EdgeKV === 'function') {
     try {
-      const edgeKv = new globalThis.EdgeKV({ namespace });
+      const edgeKv = new g.EdgeKV({ namespace });
       if (edgeKv && typeof edgeKv.get === 'function' && typeof edgeKv.put === 'function') {
         return edgeKv;
       }

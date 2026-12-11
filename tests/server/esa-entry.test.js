@@ -78,7 +78,7 @@ describe('ESA Node 24 entry', () => {
     expect(res.status).toBe(200);
   });
 
-  it('uses EdgeKV / RISK_KV when configured and falls back to instance memory otherwise', async () => {
+  it('uses EdgeKV / BFAV_RISK_KV when configured and falls back to instance memory otherwise', async () => {
     const store = new Map();
     const kv = {
       get: vi.fn(async (key) => store.get(key) ?? null),
@@ -86,7 +86,7 @@ describe('ESA Node 24 entry', () => {
         store.set(key, val);
       }),
     };
-    const env = { RATE_LIMIT_SECRET: 'esa-kv', RISK_KV: kv };
+    const env = { RATE_LIMIT_SECRET: 'esa-kv', BFAV_RISK_KV: kv };
     const fetchImpl = vi.fn(async () => new Response('', { status: 412 }));
     const deps = {
       client: createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 }),

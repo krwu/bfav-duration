@@ -116,11 +116,17 @@ describe('risk-breaker stores & createRiskBreaker', () => {
     });
   });
 
-  it('resolveKvBinding detects RISK_KV, BFAV_KV, or ESA EdgeKV namespace', () => {
+  it('resolveKvBinding detects BFAV_RISK_KV object or ESA EdgeKV namespace', () => {
     const kv = { get: () => null, put: () => {} };
-    expect(resolveKvBinding({ RISK_KV: kv })).toBe(kv);
-    expect(resolveKvBinding({ BFAV_KV: kv })).toBe(kv);
+    expect(resolveKvBinding({ BFAV_RISK_KV: kv })).toBe(kv);
     expect(resolveKvBinding({})).toBeNull();
+
+    vi.stubGlobal('BFAV_RISK_KV', kv);
+    try {
+      expect(resolveKvBinding({})).toBe(kv);
+    } finally {
+      vi.unstubAllGlobals();
+    }
 
     class FakeEdgeKV {
       constructor(opts) {
@@ -133,9 +139,18 @@ describe('risk-breaker stores & createRiskBreaker', () => {
     }
     vi.stubGlobal('EdgeKV', FakeEdgeKV);
     try {
-      const resolved = resolveKvBinding({ ESA_KV_NAMESPACE: 'ns-risk' });
-      expect(resolved).toBeInstanceOf(FakeEdgeKV);
-      expect(resolved.opts).toEqual({ namespace: 'ns-risk' });
+      const resolvedFromEnv = resolveKvBinding({ BFAV_RISK_KV: 'bfav' });
+      expect(resolvedFromEnv).toBeInstanceOf(FakeEdgeKV);
+      expect(resolvedFromEnv.opts).toEqual({ namespace: 'bfav' });
+
+      process.env.BFAV_RISK_KV = 'bfav-proc';
+      try {
+        const resolvedFromProcess = resolveKvBinding({});
+        expect(resolvedFromProcess).toBeInstanceOf(FakeEdgeKV);
+        expect(resolvedFromProcess.opts).toEqual({ namespace: 'bfav-proc' });
+      } finally {
+        delete process.env.BFAV_RISK_KV;
+      }
     } finally {
       vi.unstubAllGlobals();
     }
