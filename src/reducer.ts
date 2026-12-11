@@ -48,6 +48,7 @@ export interface StoredValues {
   mid?: string;
   mediaId?: string;
   allParts?: boolean;
+  riskBlockedUntil?: number | null;
 }
 
 export interface CollectProgress {
@@ -70,6 +71,7 @@ export interface State {
   progress: CollectProgress | null;
   summary: Summary | null;
   error: string | null;
+  riskBlockedUntil: number | null;
 }
 
 export type Action =
@@ -86,6 +88,7 @@ export type Action =
   | { type: 'PROGRESS'; progress: CollectProgress }
   | { type: 'SUMMARY_OK'; summary: Summary }
   | { type: 'SUMMARY_FAIL'; message: string }
+  | { type: 'SET_RISK_BLOCKED'; until: number | null }
   | { type: 'BACK_TO_CONFIG' }
   | { type: 'BACK_TO_INPUT' }
   | { type: 'RESET' };
@@ -105,6 +108,7 @@ export function createInitialState(stored: StoredValues = {}): State {
     progress: null,
     summary: null,
     error: null,
+    riskBlockedUntil: stored.riskBlockedUntil ?? null,
   };
 }
 
@@ -161,6 +165,8 @@ export function reducer(state: State, action: Action): State {
       return { ...state, step: 'result', summary: action.summary, progress: null };
     case 'SUMMARY_FAIL':
       return { ...state, step: 'error', error: action.message, progress: null };
+    case 'SET_RISK_BLOCKED':
+      return { ...state, riskBlockedUntil: action.until };
     case 'BACK_TO_CONFIG':
       return { ...state, step: 'config', error: null, progress: null };
     case 'BACK_TO_INPUT':

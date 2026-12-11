@@ -1,6 +1,30 @@
 import { describe, it, expect, vi } from 'vitest';
-import { acquireTicket, getFolders, getMediaPage, getPartDuration, normalizeError } from '../../src/api';
+import {
+  acquireTicket,
+  getFolders,
+  getMediaPage,
+  getPartDuration,
+  isRiskControlError,
+  normalizeError,
+  RISK_LIMIT_MESSAGE,
+  RiskControlError,
+} from '../../src/api';
+import { KEYS, type KeyValueStore } from '../../src/storage';
 import { SESSION_HEADER } from '../../shared/session.js';
+
+function memoryStore(initial: Record<string, string> = {}): KeyValueStore & { data: Record<string, string> } {
+  const data = { ...initial };
+  return {
+    data,
+    getItem: (key) => (key in data ? data[key] : null),
+    setItem: (key, value) => {
+      data[key] = value;
+    },
+    removeItem: (key) => {
+      delete data[key];
+    },
+  };
+}
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -9,10 +33,16 @@ const jsonResponse = (body: unknown, status = 200) =>
   });
 
 describe('normalizeError', () => {
-  it('maps risk-control codes to a friendly message', () => {
+  it('maps risk-control stage and codes to the unified 10-minute cooldown message', () => {
+    expect(
+      normalizeError(503, {
+        ok: false,
+        error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_LIMIT_MESSAGE, retryAfter: 600 },
+      }),
+    ).toBe(RISK_LIMIT_MESSAGE);
     for (const code of [-352, -412, 412]) {
-      expect(normalizeError(502, { ok: false, error: { stage: 'media', code, message: 'raw' } })).toContain(
-        '风控',
+      expect(normalizeError(502, { ok: false, error: { stage: 'media', code, message: 'raw' } })).toBe(
+        RISK_LIMIT_MESSAGE,
       );
     }
   });
@@ -61,9 +91,44 @@ describe('getFolders', () => {
     expect(result.session).toBeNull();
   });
 
-  it('throws a friendly message on a 502', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse({ error: { stage: 'folders', code: -352, message: 'raw' } }, 502));
-    await expect(getFolders(1, fetchImpl as unknown as typeof fetch)).rejects.toThrow('风控');
+  it('throws RiskControlError and persists 10-minute lock in localStorage on 503 / -352', async () => {
+    const store = memoryStore();
+    const nowMs = 1_700_000_000_000;
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(
+        {
+          ok: false,
+          error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_LIMIT_MESSAGE, retryAfter: 600 },
+        },
+        503,
+      ),
+    );
+    let caught: unknown;
+    try {
+      await getFolders(1, fetchImpl as unknown as typeof fetch, null, { now: () => nowMs, store });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isRiskControlError(caught)).toBe(true);
+    expect((caught as RiskControlError).message).toBe(RISK_LIMIT_MESSAGE);
+    expect(store.data[KEYS.riskBlockedUntil]).toBe(String(nowMs + 600_000));
+
+    // Subsequent calls within 10 minutes short-circuit locally without hitting network.
+    const spy2 = vi.fn();
+    await expect(
+      getMediaPage({ mediaId: 1, pn: 1 }, spy2 as unknown as typeof fetch, {
+        now: () => nowMs + 60_000,
+        store,
+      }),
+    ).rejects.toThrow(RISK_LIMIT_MESSAGE);
+    expect(spy2).not.toHaveBeenCalled();
+
+    // After 10 minutes, network requests resume.
+    const spy3 = vi.fn(async () => jsonResponse({ ok: true, count: 0, folders: [] }));
+    await expect(
+      getFolders(1, spy3 as unknown as typeof fetch, null, { now: () => nowMs + 600_000, store }),
+    ).resolves.toMatchObject({ folders: [] });
+    expect(spy3).toHaveBeenCalledTimes(1);
   });
 
   it('throws a friendly message on a network error', async () => {
@@ -133,15 +198,30 @@ describe('normalizeError — rate limit and auth', () => {
 
 describe('acquireTicket', () => {
   it('requests /api/ticket with same-origin credentials', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, reused: false, remainingRuns: 5 }));
+    const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, reused: false, remainingRuns: 5, riskBlocked: false }));
     const result = await acquireTicket(fetchImpl as unknown as typeof fetch);
     expect(fetchImpl).toHaveBeenCalledWith('/api/ticket', { credentials: 'same-origin' });
-    expect(result).toEqual({ reused: false, remainingRuns: 5 });
+    expect(result).toEqual({ reused: false, remainingRuns: 5, riskBlocked: false });
+  });
+
+  it('syncs riskBlocked status into localStorage when server reports cooldown', async () => {
+    const store = memoryStore();
+    const nowMs = 1_700_000_000_000;
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({ ok: true, reused: true, remainingRuns: 5, riskBlocked: true, riskRetryAfter: 420 }),
+    );
+    const res = await acquireTicket(fetchImpl as unknown as typeof fetch, { now: () => nowMs, store });
+    expect(res).toEqual({ reused: true, remainingRuns: 5, riskBlocked: true, riskRetryAfter: 420 });
+    expect(store.data[KEYS.riskBlockedUntil]).toBe(String(nowMs + 420_000));
   });
 
   it('reports a reused ticket', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, reused: true, remainingRuns: 2 }));
-    await expect(acquireTicket(fetchImpl as unknown as typeof fetch)).resolves.toEqual({ reused: true, remainingRuns: 2 });
+    await expect(acquireTicket(fetchImpl as unknown as typeof fetch)).resolves.toEqual({
+      reused: true,
+      remainingRuns: 2,
+      riskBlocked: false,
+    });
   });
 
   it('throws the friendly message on a 429', async () => {

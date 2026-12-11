@@ -1,11 +1,44 @@
 import type { Folder } from './reducer';
 import { SESSION_HEADER } from '../shared/session.js';
+import {
+  RISK_COOLDOWN_MS,
+  loadRiskBlockedUntil,
+  saveRiskBlockedUntil,
+  type KeyValueStore,
+} from './storage';
+
+export const RISK_LIMIT_MESSAGE = '上游限频，请10分钟后再尝试';
+
+export class RiskControlError extends Error {
+  retryAfterSec: number;
+  blockedUntil: number;
+
+  constructor(message: string, retryAfterSec: number, blockedUntil: number) {
+    super(message);
+    this.name = 'RiskControlError';
+    this.retryAfterSec = retryAfterSec;
+    this.blockedUntil = blockedUntil;
+  }
+}
+
+export function isRiskControlError(error: unknown): error is RiskControlError {
+  return error instanceof RiskControlError;
+}
 
 interface ApiErrorBody {
   ok?: boolean;
   message?: string;
   error?: { stage?: string; code?: string | number; message?: string; retryAfter?: number };
   session?: string | null;
+}
+
+function isRiskControlPayload(status: number, body: unknown): boolean {
+  const err = body && typeof body === 'object' ? (body as ApiErrorBody).error : undefined;
+  const stage = err?.stage;
+  const code = err?.code;
+  if (stage === 'risk-control' || code === 'upstream-risk-control') return true;
+  if (stage === 'bootstrap') return false;
+  return status === 412 || code === -352 || code === -412 || code === 412;
 }
 
 /** Turn an upstream failure into a short, user-facing Chinese message. */
@@ -28,12 +61,12 @@ export function normalizeError(status: number, body: unknown): string {
   }
   if (status === 403 && stage === 'auth') return '访问凭据无效或已过期，请刷新页面后重试';
   if (status === 403 && stage === 'run') return message || '统计会话已失效，请重新开始统计';
+  if (isRiskControlPayload(status, body)) return RISK_LIMIT_MESSAGE;
   // Keep the upstream detail visible — a datacenter IP can fail the init
   // request for many different reasons and a generic message hides the cause.
   if (stage === 'bootstrap') {
     return message ? `无法初始化 B 站会话：${message}` : '无法初始化 B 站会话，请稍后重试';
   }
-  if (code === -352 || code === -412 || code === 412) return 'B 站触发风控校验，请稍后重试';
   if (code === -404) return '收藏夹不存在或为私密收藏夹';
   if (stage === 'media' || stage === 'pagelist' || stage === 'folders') {
     return message || '获取数据失败，请稍后重试';
@@ -74,13 +107,20 @@ function isAuthFailure(res: Response, body: unknown): boolean {
   return res.status === 403 && (body as ApiErrorBody | null)?.error?.stage === 'auth';
 }
 
+export interface ApiClientOptions {
+  now?: () => number;
+  store?: KeyValueStore | null;
+}
+
 /**
  * Request (or reuse) the visit ticket cookie. Reusing keeps the used quota, so
  * calling this on every page load never resets the rate limit.
  */
 export async function acquireTicket(
   fetchImpl: typeof fetch = fetch,
-): Promise<{ reused: boolean; remainingRuns: number }> {
+  opts: ApiClientOptions = {},
+): Promise<{ reused: boolean; remainingRuns: number; riskBlocked: boolean; riskRetryAfter?: number }> {
+  const now = opts.now ?? (() => Date.now());
   let res: Response;
   try {
     res = await fetchImpl('/api/ticket', { credentials: 'same-origin' });
@@ -90,20 +130,58 @@ export async function acquireTicket(
   const body = await readJson(res);
   const parsed = body && typeof body === 'object' ? (body as ApiErrorBody & Record<string, unknown>) : null;
   if (!res.ok || parsed?.ok === false) throw new Error(normalizeError(res.status, body));
-  return { reused: Boolean(parsed?.reused), remainingRuns: Number(parsed?.remainingRuns) || 0 };
+  const riskBlocked = Boolean(parsed?.riskBlocked);
+  const riskRetryAfter =
+    typeof parsed?.riskRetryAfter === 'number' && Number.isFinite(parsed.riskRetryAfter)
+      ? parsed.riskRetryAfter
+      : undefined;
+  if (riskBlocked) {
+    const waitMs = riskRetryAfter && riskRetryAfter > 0 ? riskRetryAfter * 1000 : RISK_COOLDOWN_MS;
+    saveRiskBlockedUntil(now() + waitMs, opts.store);
+  }
+  return {
+    reused: Boolean(parsed?.reused),
+    remainingRuns: Number(parsed?.remainingRuns) || 0,
+    riskBlocked,
+    ...(riskRetryAfter !== undefined ? { riskRetryAfter } : {}),
+  };
 }
 
-async function request(url: string, fetchImpl: typeof fetch, session?: string | null): Promise<unknown> {
+async function request(
+  url: string,
+  fetchImpl: typeof fetch,
+  session?: string | null,
+  opts: ApiClientOptions = {},
+): Promise<unknown> {
+  const now = opts.now ?? (() => Date.now());
+  const blockedUntil = loadRiskBlockedUntil(now(), opts.store);
+  if (blockedUntil !== null) {
+    const retryAfterSec = Math.max(1, Math.ceil((blockedUntil - now()) / 1000));
+    throw new RiskControlError(RISK_LIMIT_MESSAGE, retryAfterSec, blockedUntil);
+  }
+
   let { res, body } = await send(url, fetchImpl, session);
   // Missing / expired ticket (e.g. a tab left open past its lifetime): get a
-  // fresh one and retry once. Rate-limit (429) responses are never retried.
+  // fresh one and retry once. Rate-limit (429) and risk-control responses are never retried.
   if (isAuthFailure(res, body)) {
-    await acquireTicket(fetchImpl).catch(() => undefined);
+    await acquireTicket(fetchImpl, opts).catch(() => undefined);
     ({ res, body } = await send(url, fetchImpl, session));
   }
   const failed =
     !res.ok || (body !== null && typeof body === 'object' && (body as ApiErrorBody).ok === false);
-  if (failed) throw new Error(normalizeError(res.status, body));
+  if (failed) {
+    if (isRiskControlPayload(res.status, body)) {
+      const retryAfterRaw = Number((body as ApiErrorBody | null)?.error?.retryAfter);
+      const retryAfterSec =
+        Number.isFinite(retryAfterRaw) && retryAfterRaw > 0
+          ? Math.ceil(retryAfterRaw)
+          : Math.ceil(RISK_COOLDOWN_MS / 1000);
+      const until = now() + retryAfterSec * 1000;
+      saveRiskBlockedUntil(until, opts.store);
+      throw new RiskControlError(RISK_LIMIT_MESSAGE, retryAfterSec, until);
+    }
+    throw new Error(normalizeError(res.status, body));
+  }
   return body;
 }
 
@@ -111,11 +189,13 @@ export async function getFolders(
   mid: number,
   fetchImpl: typeof fetch = fetch,
   session?: string | null,
+  opts: ApiClientOptions = {},
 ): Promise<{ count: number; folders: Folder[]; session: string | null }> {
   const body = (await request(
     `/api/folders?mid=${encodeURIComponent(String(mid))}`,
     fetchImpl,
     session,
+    opts,
   )) as {
     count: number;
     folders: Folder[];
@@ -139,13 +219,14 @@ export interface MediaPage {
 export async function getMediaPage(
   params: { mediaId: number; pn: number; mid?: number | null; session?: string | null },
   fetchImpl: typeof fetch = fetch,
+  opts: ApiClientOptions = {},
 ): Promise<MediaPage> {
   const query = new URLSearchParams({
     mediaId: String(params.mediaId),
     pn: String(params.pn),
   });
   if (params.mid) query.set('mid', String(params.mid));
-  const body = (await request(`/api/media-page?${query.toString()}`, fetchImpl, params.session)) as MediaPage & {
+  const body = (await request(`/api/media-page?${query.toString()}`, fetchImpl, params.session, opts)) as MediaPage & {
     session?: string | null;
   };
   return {
@@ -160,10 +241,11 @@ export async function getMediaPage(
 export async function getPartDuration(
   params: { bvid: string; mid?: number | null; session?: string | null },
   fetchImpl: typeof fetch = fetch,
+  opts: ApiClientOptions = {},
 ): Promise<{ bvid: string; duration: number; session: string | null }> {
   const query = new URLSearchParams({ bvid: params.bvid });
   if (params.mid) query.set('mid', String(params.mid));
-  const body = (await request(`/api/part-duration?${query.toString()}`, fetchImpl, params.session)) as {
+  const body = (await request(`/api/part-duration?${query.toString()}`, fetchImpl, params.session, opts)) as {
     bvid?: string;
     duration: number;
     session?: string | null;

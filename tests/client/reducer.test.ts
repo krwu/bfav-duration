@@ -30,6 +30,18 @@ describe('createInitialState', () => {
     expect(state.session).toBeNull();
     expect(state.progress).toBeNull();
     expect(state.error).toBeNull();
+    expect(state.riskBlockedUntil).toBeNull();
+  });
+
+  it('tracks SET_RISK_BLOCKED across state transitions', () => {
+    let state = createInitialState({ riskBlockedUntil: 12345 });
+    expect(state.riskBlockedUntil).toBe(12345);
+    state = reducer(state, { type: 'BACK_TO_INPUT' });
+    expect(state.riskBlockedUntil).toBe(12345);
+    state = reducer(state, { type: 'SET_RISK_BLOCKED', until: 99999 });
+    expect(state.riskBlockedUntil).toBe(99999);
+    state = reducer(state, { type: 'SET_RISK_BLOCKED', until: null });
+    expect(state.riskBlockedUntil).toBeNull();
   });
 
   it('autofills a stored mid and defaults to mid mode', () => {
