@@ -12,7 +12,7 @@
 export const DEFAULT_RATE_LIMIT_POLICY = Object.freeze({
   runWindowMs: 10 * 60 * 1000,
   maxRunsPerWindow: 5,
-  activeRunTtlMs: 10 * 60 * 1000,
+  activeRunTtlMs: 20 * 60 * 1000,
   maxPagesPerRun: 60,
   maxPartsPerRun: 500,
   foldersBurstWindowMs: 10_000,

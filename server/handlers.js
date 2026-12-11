@@ -1,4 +1,6 @@
-import { createBiliClient, BiliApiError } from './bili-client.js';
+import { createBiliClient, BiliApiError, isRiskControlError } from './bili-client.js';
+import { defaultAnonSessionCache } from './anon-session.js';
+import { defaultRiskBreaker, RISK_MESSAGE } from './risk-breaker.js';
 import { parsePositiveId, parseBvid } from '../shared/validate.js';
 import { buildCookie } from '../shared/fingerprint.js';
 import { encodeSession, decodeSession, SESSION_HEADER } from '../shared/session.js';
@@ -35,9 +37,44 @@ export function jsonResponse(body, status = 200, extraHeaders = {}) {
   });
 }
 
+/** @param {number} retryAfterSec @param {Record<string, unknown>} [extra] @param {Record<string, string>} [headers] */
+function riskControlResponse(retryAfterSec, extra = {}, headers = {}) {
+  return jsonResponse(
+    {
+      ok: false,
+      error: {
+        stage: 'risk-control',
+        code: 'upstream-risk-control',
+        message: RISK_MESSAGE,
+        retryAfter: retryAfterSec,
+        ...extra,
+      },
+    },
+    503,
+    {
+      ...(retryAfterSec > 0 ? { 'retry-after': String(retryAfterSec) } : {}),
+      ...headers,
+    },
+  );
+}
+
 /** @param {number} status @param {string} stage @param {string} message */
 function errorResponse(status, stage, message, code = 'invalid-input', headers = {}) {
   return jsonResponse({ ok: false, error: { stage, code, message } }, status, headers);
+}
+
+/** @param {unknown} error @param {{auth: {now: number}, breaker: ReturnType<typeof breakerOf>, deps: object, headers?: Record<string, string>}} ctx */
+async function handleUpstreamFailure(error, { auth, breaker, deps, headers = {} }) {
+  if (isRiskControlError(error)) {
+    console.error(
+      '[fav-duration] upstream risk control',
+      JSON.stringify({ stage: error.stage, code: error.code, message: error.message }),
+    );
+    const tripped = await breaker.trip(auth.now);
+    anonCacheOf(deps).clear();
+    return riskControlResponse(tripped.retryAfterSec, { upstreamCode: error.code }, headers);
+  }
+  return upstreamResponse(error, headers);
 }
 
 /** @param {unknown} error @param {Record<string, string>} [headers] */
@@ -77,34 +114,49 @@ function makeClient(deps = {}) {
   });
 }
 
+const nowOf = (deps) => (deps.now ?? (() => Date.now()))();
+const limiterOf = (deps) => deps.rateLimiter ?? defaultRateLimiter;
+const breakerOf = (deps) => deps.riskBreaker ?? defaultRiskBreaker;
+const anonCacheOf = (deps) => deps.anonSessionCache ?? defaultAnonSessionCache;
+const isSecure = (request) => new URL(request.url).protocol === 'https:';
+
 /**
- * Reuse a session token, or mint a cookie (network bootstrap unless
- * `localSessionOnly` is set, which only generates a local fingerprint).
+ * Reuse a session token, an instance-cached anonymous session (refreshing
+ * `bili_ticket` when near expiry), or run a full upstream bootstrap.
  *
  * @param {Request} request
  * @param {number|null} mid
  * @param {object} deps
+ * @param {ReturnType<typeof createBiliClient>} [client]
  * @returns {Promise<string>}
  */
-async function resolveCookie(request, mid, deps) {
+async function resolveCookie(request, mid, deps, client = makeClient(deps)) {
   const existing = decodeSession(request.headers.get(SESSION_HEADER));
   if (existing) return existing;
+  const now = nowOf(deps);
   if (deps.localSessionOnly) {
-    const now = deps.now ?? (() => Date.now());
     const rng = deps.rng ?? Math.random;
-    return buildCookie({}, { now: Math.floor(now() / 1000), rng });
+    return buildCookie({}, { now: Math.floor(now / 1000), nowMs: now, rng });
   }
-  return makeClient(deps).bootstrap(mid);
+  const cache = anonCacheOf(deps);
+  const cached = cache.get(now);
+  if (cached) {
+    if (cached.needsTicketRefresh && typeof client.refreshWebTicket === 'function') {
+      const refreshed = await client.refreshWebTicket(cached.cookie);
+      cache.set(refreshed, now);
+      return refreshed;
+    }
+    return cached.cookie;
+  }
+  const cookie = await client.bootstrap(mid);
+  cache.set(cookie, now);
+  return cookie;
 }
 
 /** @param {Record<string, unknown>} body @param {string} cookie */
 function withSession(body, cookie) {
   return { ...body, session: encodeSession(cookie) };
 }
-
-const nowOf = (deps) => (deps.now ?? (() => Date.now()))();
-const limiterOf = (deps) => deps.rateLimiter ?? defaultRateLimiter;
-const isSecure = (request) => new URL(request.url).protocol === 'https:';
 
 const AUTH_MESSAGES = {
   missing: '缺少访问凭据，请刷新页面后重试',
@@ -194,6 +246,10 @@ export async function handleTicket(request, deps = {}) {
   const now = nowOf(deps);
   const secret = resolveSecret(deps.env);
   const limiter = limiterOf(deps);
+  const risk = await breakerOf(deps).check(now);
+  const riskMeta = risk.blocked
+    ? { riskBlocked: true, riskRetryAfter: risk.retryAfterSec }
+    : { riskBlocked: false };
   const token = parseCookieHeader(request.headers.get('cookie'), TICKET_COOKIE_NAME);
   const verified = await verifyTicket(token, secret, now);
 
@@ -203,6 +259,7 @@ export async function handleTicket(request, deps = {}) {
       reused: true,
       expiresAt: verified.payload.exp,
       remainingRuns: limiter.remainingRuns(verified.payload, now),
+      ...riskMeta,
     });
   }
 
@@ -217,6 +274,7 @@ export async function handleTicket(request, deps = {}) {
       reused: false,
       expiresAt: payload.exp,
       remainingRuns: limiter.remainingRuns(payload, now),
+      ...riskMeta,
     },
     200,
     { 'set-cookie': serializeTicketCookie(signed, { secure: isSecure(request) }) },
@@ -235,6 +293,10 @@ export async function handleFolders(request, deps = {}) {
 
   const auth = await authenticate(request, deps);
   if (auth.response) return auth.response;
+  const breaker = breakerOf(deps);
+  const risk = await breaker.check(auth.now);
+  if (risk.blocked) return riskControlResponse(risk.retryAfterSec);
+
   const decision = limiterOf(deps).consumeFolders({
     payload: auth.payload,
     clientIp: auth.clientIp,
@@ -245,11 +307,11 @@ export async function handleFolders(request, deps = {}) {
 
   try {
     const client = makeClient(deps);
-    const cookie = await resolveCookie(request, mid, deps);
+    const cookie = await resolveCookie(request, mid, deps, client);
     const { count, folders } = await client.fetchFolders(mid, cookie);
     return jsonResponse(withSession({ ok: true, mid, count, folders }, cookie), 200, headers);
   } catch (error) {
-    return upstreamResponse(error, headers);
+    return handleUpstreamFailure(error, { auth, breaker, deps, headers });
   }
 }
 
@@ -269,6 +331,10 @@ export async function handleMediaPage(request, deps = {}) {
 
   const auth = await authenticate(request, deps);
   if (auth.response) return auth.response;
+  const breaker = breakerOf(deps);
+  const risk = await breaker.check(auth.now);
+  if (risk.blocked) return riskControlResponse(risk.retryAfterSec);
+
   const decision = limiterOf(deps).consumeMediaPage({
     payload: auth.payload,
     mediaId,
@@ -282,7 +348,7 @@ export async function handleMediaPage(request, deps = {}) {
 
   try {
     const client = makeClient(deps);
-    const cookie = await resolveCookie(request, mid, deps);
+    const cookie = await resolveCookie(request, mid, deps, client);
     const page = await client.fetchMediaPage(mediaId, pn, cookie, { mid });
     return jsonResponse(
       withSession(
@@ -300,7 +366,7 @@ export async function handleMediaPage(request, deps = {}) {
       headers,
     );
   } catch (error) {
-    return upstreamResponse(error, headers);
+    return handleUpstreamFailure(error, { auth, breaker, deps, headers });
   }
 }
 
@@ -317,6 +383,10 @@ export async function handlePartDuration(request, deps = {}) {
 
   const auth = await authenticate(request, deps);
   if (auth.response) return auth.response;
+  const breaker = breakerOf(deps);
+  const risk = await breaker.check(auth.now);
+  if (risk.blocked) return riskControlResponse(risk.retryAfterSec);
+
   const decision = limiterOf(deps).consumePartDuration({
     payload: auth.payload,
     clientIp: auth.clientIp,
@@ -326,10 +396,10 @@ export async function handlePartDuration(request, deps = {}) {
 
   try {
     const client = makeClient(deps);
-    const cookie = await resolveCookie(request, mid, deps);
+    const cookie = await resolveCookie(request, mid, deps, client);
     const duration = await client.fetchFirstPartDuration(bvid, cookie);
     return jsonResponse(withSession({ ok: true, bvid, duration }, cookie));
   } catch (error) {
-    return upstreamResponse(error);
+    return handleUpstreamFailure(error, { auth, breaker, deps });
   }
 }

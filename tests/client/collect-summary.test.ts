@@ -1,7 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
 import { collectSummary, COLLECT_LIMITS } from '../../src/collect-summary';
+import { isRiskControlError, RISK_LIMIT_MESSAGE } from '../../src/api';
 import { SESSION_HEADER } from '../../shared/session.js';
 import { DEFAULT_RATE_LIMIT_POLICY } from '../../server/rate-limit.js';
+import type { KeyValueStore } from '../../src/storage';
+
+const noStore: KeyValueStore = {
+  getItem: () => null,
+  setItem: () => {},
+};
 
 const jsonResponse = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -28,14 +35,18 @@ function pageBody(overrides: Record<string, unknown> = {}) {
 }
 
 describe('COLLECT_LIMITS', () => {
-  it('caps pagination and part-lookup concurrency', () => {
+  it('uses conservative pacing, serial multi-part lookups and periodic long pauses', () => {
     expect(COLLECT_LIMITS.maxPages).toBe(60);
     expect(COLLECT_LIMITS.maxMedias).toBe(2000);
-    expect(COLLECT_LIMITS.concurrency).toBe(3);
-    expect(COLLECT_LIMITS.jitterMinMs).toBe(150);
-    expect(COLLECT_LIMITS.jitterMaxMs).toBe(300);
-    expect(COLLECT_LIMITS.pageGapMinMs).toBe(100);
-    expect(COLLECT_LIMITS.pageGapMaxMs).toBe(200);
+    expect(COLLECT_LIMITS.concurrency).toBe(1);
+    expect(COLLECT_LIMITS.jitterMinMs).toBe(800);
+    expect(COLLECT_LIMITS.jitterMaxMs).toBe(1800);
+    expect(COLLECT_LIMITS.pageGapMinMs).toBe(800);
+    expect(COLLECT_LIMITS.pageGapMaxMs).toBe(2000);
+    expect(COLLECT_LIMITS.longPauseEveryMin).toBe(10);
+    expect(COLLECT_LIMITS.longPauseEveryMax).toBe(20);
+    expect(COLLECT_LIMITS.longPauseMinMs).toBe(2500);
+    expect(COLLECT_LIMITS.longPauseMaxMs).toBe(4500);
   });
 
   it('never exceeds the per-run caps enforced by the server', () => {
@@ -80,20 +91,23 @@ describe('collectSummary', () => {
     });
   });
 
-  it('pauses briefly between pages but not before the first one', async () => {
+  it('pauses between pages with long-pause cadence and never sleeps before the first request', async () => {
     const sleep = vi.fn(async (_ms: number) => {});
     const fetchImpl = vi.fn(async (url: string) => {
-      const pn = new URL(url, 'https://example.com').searchParams.get('pn');
+      const pn = Number(new URL(url, 'https://example.com').searchParams.get('pn'));
       return jsonResponse(
-        pageBody({ pn: Number(pn), hasMore: pn !== '3', medias: [{ id: Number(pn), bvid: 'BV1TG411W7yx', page: 1, duration: 5 }] }),
+        pageBody({ pn, hasMore: pn < 12, medias: [{ id: pn, bvid: 'BV1TG411W7yx', page: 1, duration: 5 }] }),
       );
     });
     await collectSummary(
       { mediaId: 1, allParts: true },
-      { fetchImpl: fetchImpl as unknown as typeof fetch, sleep, rng: () => 0 },
+      { fetchImpl: fetchImpl as unknown as typeof fetch, sleep, rng: () => 0, apiOptions: { store: noStore } },
     );
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
-    expect(sleep.mock.calls.map((call) => call[0])).toEqual([100, 100]);
+    expect(fetchImpl).toHaveBeenCalledTimes(12);
+    // 11 gaps total; with rng()===0, longPauseEveryMin=10 triggers extra 2500ms on the 10th gap (index 9).
+    expect(sleep.mock.calls.map((call) => call[0])).toEqual([
+      800, 800, 800, 800, 800, 800, 800, 800, 800, 3300, 800,
+    ]);
   });
 
   it('does not call pagelist when allParts is on', async () => {
@@ -147,16 +161,49 @@ describe('collectSummary', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it('fails the whole run when a list page fails', async () => {
-    const fetchImpl = vi.fn(async () =>
-      jsonResponse({ ok: false, error: { stage: 'media', code: -352, message: '风控' } }, 502),
+  it('aborts the whole run immediately when risk control occurs in pagination or multi-part phase', async () => {
+    const pageRiskFetch = vi.fn(async () =>
+      jsonResponse({ ok: false, error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_LIMIT_MESSAGE } }, 503),
     );
-    await expect(
-      collectSummary(
+    let pageErr: unknown;
+    try {
+      await collectSummary(
         { mediaId: 1 },
-        { fetchImpl: fetchImpl as unknown as typeof fetch, sleep: async () => {}, rng: () => 0 },
-      ),
-    ).rejects.toThrow('风控');
+        { fetchImpl: pageRiskFetch as unknown as typeof fetch, sleep: async () => {}, rng: () => 0, apiOptions: { store: noStore } },
+      );
+    } catch (error) {
+      pageErr = error;
+    }
+    expect(isRiskControlError(pageErr)).toBe(true);
+
+    // Multi-part phase with 2 multi-P videos: first hits risk control -> second is NEVER requested.
+    const partRiskFetch = vi.fn(async (url: string) => {
+      if (String(url).includes('/api/part-duration')) {
+        return jsonResponse(
+          { ok: false, error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_LIMIT_MESSAGE } },
+          503,
+        );
+      }
+      return jsonResponse(
+        pageBody({
+          medias: [
+            { id: 1, bvid: 'BV1TG411W7yx', title: '多P1', page: 2, duration: 100, cover: '' },
+            { id: 2, bvid: 'BV1pBxjeGEPb', title: '多P2', page: 3, duration: 200, cover: '' },
+          ],
+        }),
+      );
+    });
+    let partErr: unknown;
+    try {
+      await collectSummary(
+        { mediaId: 1, allParts: false },
+        { fetchImpl: partRiskFetch as unknown as typeof fetch, sleep: async () => {}, rng: () => 0, apiOptions: { store: noStore } },
+      );
+    } catch (error) {
+      partErr = error;
+    }
+    expect(isRiskControlError(partErr)).toBe(true);
+    expect(partRiskFetch).toHaveBeenCalledTimes(2);
   });
 
   it('reuses the session returned by the first page', async () => {

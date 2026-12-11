@@ -19,6 +19,10 @@ const payload = () => createTicketPayload({ now: NOW, randomBytes: fixedBytes })
 const req = (headers) => new Request('https://example.com/api/ticket', { headers });
 
 describe('createTicketPayload / randomId', () => {
+  it('sets ticket lifetime to 60 minutes', () => {
+    expect(TICKET_TTL_MS).toBe(60 * 60 * 1000);
+  });
+
   it('is deterministic with injected entropy and time', () => {
     expect(randomId(fixedBytes)).toBe('0102030405060708090a0b0c0d0e0f10');
     expect(payload()).toEqual({

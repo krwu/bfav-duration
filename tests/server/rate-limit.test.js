@@ -27,6 +27,7 @@ describe('policy defaults', () => {
     expect(DEFAULT_RATE_LIMIT_POLICY).toMatchObject({
       runWindowMs: 10 * MIN,
       maxRunsPerWindow: 5,
+      activeRunTtlMs: 20 * MIN,
       maxPagesPerRun: 60,
       maxPartsPerRun: 500,
       maxFoldersPerBurst: 4,

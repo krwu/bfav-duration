@@ -10,13 +10,18 @@
   - 按用户 `mid`：输入数字 UID 或个人空间链接（如 `https://space.bilibili.com/1933424790`），列出该用户的公开收藏夹供选择。
   - 按收藏夹 ID：直接输入数字 ID 或收藏夹链接（如 `https://space.bilibili.com/28802351/favlist?fid=85420451&ftype=create`、`https://www.bilibili.com/medialist/detail/ml3949753793`）开始统计。
 - **多 P 时长开关**：默认关闭（多 P 视频只计入第 1P 时长）；开启后按完整分 P 总时长统计。
-- **自动记忆偏好**：记住上次使用的 `mid`、收藏夹 ID 及「统计多 P 时长」开关状态。
+- **自动记忆偏好与本地缓存**：记住上次使用的 `mid`、收藏夹 ID 及「统计多 P 时长」开关状态；按 UID 查询到的公开收藏夹列表在浏览器 `localStorage` 中缓存 10 分钟，相同 UID 10 分钟内直接取本地列表，不重复请求上游。
 - **统计结果与明细**：展示视频数量、总时长（`时:分:秒`）、逐条视频明细、跳过数量及告警提示。
-- **零配置**：无需填写 B 站账号 Cookie、Token、KV 或数据库；仅支持读取公开收藏夹。
+- **降频与风控熔断保护**：服务端优先通过上游 bootstrap 补齐设备指纹与 `bili_ticket`，前端自动拉长翻页与多 P 查询间隔；一旦上游触发风控（HTTP 412/429 或业务码 `-352`/`-412`），服务端立即停止重试并熔断 10 分钟（全站提示「上游限频，请10分钟后再尝试」），前端同步锁定 10 分钟避免重复触发。
+- **零配置**：默认无需填写 B 站账号 Cookie、Token、KV 或数据库；仅支持读取公开收藏夹。
 
 ## 手动部署
 
-三个平台均无需配置环境变量或绑定 KV / 数据库（可选设置 `RATE_LIMIT_SECRET` 环境变量加固访问限频签名）。
+三个平台均支持零配置部署（不强制环境变量或 KV / 数据库；可选设置 `RATE_LIMIT_SECRET` 环境变量加固访问限频签名）。
+
+> **全局 10 分钟风控熔断存储说明（可选增强）**：
+> - **EdgeOne Makers / 阿里云 ESA**：未配置 KV 时自动降级使用实例内存保存熔断状态；如需在多实例或冷启动间严格共享 10 分钟全局熔断，可绑定各平台免费额度的 KV（见下文对应章节）。
+> - **Cloudflare Workers**：默认直接使用原生 Cache API（`caches.default`）在边缘节点持久保存 10 分钟熔断状态，无需额外绑定 KV。
 
 ### 1. 腾讯云 EdgeOne Makers
 
@@ -30,6 +35,14 @@
    - 输出目录：`dist`
    - Node 版本：`24.18.0`
 4. 点击创建并等待部署完成。
+
+#### 可选配置：开启 10 分钟全局熔断跨实例持久化（KV）
+
+未配置 KV 时，10 分钟限频熔断仅在当前运行实例内生效；如需跨实例及冷启动全局生效，可按以下步骤绑定平台免费 KV：
+
+1. 在 EdgeOne 控制台进入 **KV 存储**，创建一个命名空间（名称可自定义，例如 `bfav`）。
+2. 进入本项目的 **设置 → KV 存储绑定**，将刚创建的命名空间绑定到本项目，**变量名填写 `BFAV_RISK_KV`**。
+3. 重新部署项目即可生效。
 
 #### 方式 B：使用 EdgeOne CLI
 
@@ -53,6 +66,14 @@ edgeone makers deploy -n fav-duration
    - Node 版本：`24.18.0`
 4. 开始部署并等待完成。
 
+#### 可选配置：开启 10 分钟全局熔断跨实例持久化（EdgeKV）
+
+未配置 KV 时，10 分钟限频熔断仅在当前运行实例内生效；如需跨实例及冷启动全局生效，可按以下步骤配置平台免费 EdgeKV：
+
+1. 在 ESA 控制台进入 **边缘存储（EdgeKV）**，创建一个命名空间（名称可自定义，例如 `bfav`）。
+2. 进入本项目的 **设置 → 环境变量**，新增变量 **`BFAV_RISK_KV`**，值填写刚创建的命名空间名称（例如 `bfav`）。
+3. 重新部署项目即可生效。
+
 #### 方式 B：使用 ESA CLI
 
 ```bash
@@ -73,7 +94,7 @@ npx wrangler login          # 或在环境变量中注入 CLOUDFLARE_API_TOKEN
 npx wrangler deploy
 ```
 
-配置文件为 [`wrangler.jsonc`](./wrangler.jsonc)（静态目录 `./dist`，Worker 入口 `./cloudflare/index.js`）。
+配置文件为 [`wrangler.jsonc`](./wrangler.jsonc)（静态目录 `./dist`，Worker 入口 `./cloudflare/index.js`）。全局 10 分钟风控熔断直接使用 Cloudflare 原生 `caches.default` Cache API，无需配置 KV 绑定。
 
 #### 方式 B：Cloudflare Workers Builds（GitHub / GitLab 镜像适用）
 

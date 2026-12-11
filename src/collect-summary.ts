@@ -4,8 +4,7 @@ import {
   resolveDuration,
   buildSummary,
 } from '../shared/summary.js';
-import { mapWithConcurrency } from '../server/concurrency.js';
-import { getMediaPage, getPartDuration } from './api';
+import { getMediaPage, getPartDuration, isRiskControlError, type ApiClientOptions } from './api';
 import type { Summary } from './reducer';
 
 export const COLLECT_LIMITS: {
@@ -16,14 +15,22 @@ export const COLLECT_LIMITS: {
   jitterMaxMs: number;
   pageGapMinMs: number;
   pageGapMaxMs: number;
+  longPauseEveryMin: number;
+  longPauseEveryMax: number;
+  longPauseMinMs: number;
+  longPauseMaxMs: number;
 } = Object.freeze({
   maxPages: 60,
   maxMedias: 2000,
-  concurrency: 3,
-  jitterMinMs: 150,
-  jitterMaxMs: 300,
-  pageGapMinMs: 100,
-  pageGapMaxMs: 200,
+  concurrency: 1,
+  jitterMinMs: 800,
+  jitterMaxMs: 1800,
+  pageGapMinMs: 800,
+  pageGapMaxMs: 2000,
+  longPauseEveryMin: 10,
+  longPauseEveryMax: 20,
+  longPauseMinMs: 2500,
+  longPauseMaxMs: 4500,
 });
 
 export interface CollectProgress {
@@ -40,8 +47,8 @@ export interface CollectSummaryInput {
 }
 
 /**
- * Browser-side pagination: each call hits one short API hop.
- * Time / randomness / sleep are injectable so tests stay offline and deterministic.
+ * Browser-side pagination: each call hits one short API hop with human-like
+ * pacing and periodic long pauses. Aborts immediately on risk control.
  */
 export async function collectSummary(
   input: CollectSummaryInput,
@@ -51,6 +58,7 @@ export async function collectSummary(
     rng?: () => number;
     onProgress?: (progress: CollectProgress) => void;
     config?: Partial<typeof COLLECT_LIMITS>;
+    apiOptions?: ApiClientOptions;
   } = {},
 ): Promise<Summary> {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -58,6 +66,27 @@ export async function collectSummary(
   const rng = deps.rng ?? Math.random;
   const onProgress = deps.onProgress ?? (() => {});
   const config = { ...COLLECT_LIMITS, ...(deps.config ?? {}) };
+  const apiOptions = deps.apiOptions ?? {};
+
+  const pickRange = (min: number, max: number) => min + rng() * Math.max(0, max - min);
+  const pickInt = (min: number, max: number) =>
+    Math.min(max, Math.floor(min + rng() * (Math.max(0, max - min) + 1)));
+
+  let requestCount = 0;
+  let nextLongPauseAt =
+    config.longPauseEveryMin > 0
+      ? pickInt(config.longPauseEveryMin, config.longPauseEveryMax)
+      : Number.POSITIVE_INFINITY;
+
+  async function paceBeforeNext(minMs: number, maxMs: number): Promise<void> {
+    if (requestCount === 0) return;
+    let delay = pickRange(minMs, maxMs);
+    if (requestCount >= nextLongPauseAt) {
+      delay += pickRange(config.longPauseMinMs, config.longPauseMaxMs);
+      nextLongPauseAt = requestCount + pickInt(config.longPauseEveryMin, config.longPauseEveryMax);
+    }
+    if (delay > 0) await sleep(delay);
+  }
 
   const { mediaId, allParts = false, mid = null } = input;
   let session = input.session ?? null;
@@ -67,8 +96,9 @@ export async function collectSummary(
   let folderTitle = '';
 
   for (let pn = 1; pn <= config.maxPages; pn += 1) {
-    if (pn > 1) await sleep(config.pageGapMinMs + rng() * (config.pageGapMaxMs - config.pageGapMinMs));
-    const page = await getMediaPage({ mediaId, pn, mid, session }, fetchImpl);
+    await paceBeforeNext(config.pageGapMinMs, config.pageGapMaxMs);
+    const page = await getMediaPage({ mediaId, pn, mid, session }, fetchImpl, apiOptions);
+    requestCount += 1;
     session = page.session ?? session;
     pages.push({ info: page.info, medias: page.medias });
     if (!folderTitle) folderTitle = page.info?.title ?? '';
@@ -89,27 +119,24 @@ export async function collectSummary(
     if (targets.length > 0) {
       onProgress({ phase: 'parts', loaded: 0, total: targets.length });
       let done = 0;
-      const settled = await mapWithConcurrency(
-        targets,
-        config.concurrency,
-        async (item) => {
-          const result = await getPartDuration({ bvid: String(item.bvid), mid, session }, fetchImpl);
+      for (const item of targets) {
+        await paceBeforeNext(config.jitterMinMs, config.jitterMaxMs);
+        try {
+          const result = await getPartDuration(
+            { bvid: String(item.bvid), mid, session },
+            fetchImpl,
+            apiOptions,
+          );
+          requestCount += 1;
           session = result.session ?? session;
-          done += 1;
-          onProgress({ phase: 'parts', loaded: done, total: targets.length });
-          return result.duration;
-        },
-        {
-          sleep,
-          jitter: () => config.jitterMinMs + rng() * (config.jitterMaxMs - config.jitterMinMs),
-        },
-      );
-      targets.forEach((item, index) => {
-        const result = settled[index];
-        if (result?.status === 'fulfilled' && typeof result.value === 'number') {
-          p1ByMedia.set(item, result.value);
+          p1ByMedia.set(item, result.duration);
+        } catch (error) {
+          if (isRiskControlError(error)) throw error;
+          requestCount += 1;
         }
-      });
+        done += 1;
+        onProgress({ phase: 'parts', loaded: done, total: targets.length });
+      }
     }
   }
 

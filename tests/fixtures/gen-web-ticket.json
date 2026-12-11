@@ -1,0 +1,15 @@
+{
+  "code": 0,
+  "message": "0",
+  "ttl": 1,
+  "data": {
+    "ticket": "eyJhbGciOiJIUzI1NiJ9.fake.ticket",
+    "created_at": 1700000000,
+    "ttl": 259200,
+    "context": {},
+    "nav": {
+      "img": "https://i0.hdslb.com/bfs/wbi/fakeimg.png",
+      "sub": "https://i0.hdslb.com/bfs/wbi/fakesub.png"
+    }
+  }
+}

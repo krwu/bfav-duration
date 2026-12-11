@@ -18,17 +18,19 @@ export const ORIGIN_SPACE = 'https://space.bilibili.com';
 export const ORIGIN_WWW = 'https://www.bilibili.com';
 export const API_BASE = 'https://api.bilibili.com';
 
+/** Anonymous anti-risk / session tokens that must be preserved in anonymous sessions. */
+export const ANON_TOKEN_COOKIE_KEYS = ['bili_ticket', 'bili_ticket_expires', 'b_lsid'];
+
 /** Account-identity cookies that must never leak into an anonymous request. */
 export const IDENTITY_COOKIE_KEYS = [
   'sessdata',
   'bili_jct',
   'dedeuserid',
   'dedeuserid__ckmd5',
-  'bili_ticket',
-  'bili_ticket_expires',
   'sid',
-  'b_lsid',
 ];
+
+const IDENTITY_SET = new Set(IDENTITY_COOKIE_KEYS);
 
 const HEX_UPPER = '0123456789ABCDEF';
 const HEX_LOWER = '0123456789abcdef';
@@ -63,6 +65,18 @@ export function genBuvidFp(rng = Math.random) {
   return hexChars(rng, 32, HEX_LOWER);
 }
 
+/**
+ * Generate a web-style `b_lsid`: 8 uppercase hex chars + "_" + millisecond timestamp hex.
+ * @param {number} [nowMs]
+ * @param {() => number} [rng]
+ * @returns {string}
+ */
+export function genBLsid(nowMs = Date.now(), rng = Math.random) {
+  const prefix = hexChars(rng, 8, HEX_UPPER);
+  const ts = Math.max(0, Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now()));
+  return `${prefix}_${ts.toString(16).toUpperCase()}`;
+}
+
 /** @param {() => number} [rng] */
 export function generateDeviceFingerprint(rng = Math.random) {
   return {
@@ -71,6 +85,40 @@ export function generateDeviceFingerprint(rng = Math.random) {
     _uuid: genUuid(rng),
     buvid_fp: genBuvidFp(rng),
   };
+}
+
+/**
+ * Parse a `Cookie` header string into a key->value map (skips empty/malformed parts).
+ * @param {string|null|undefined} cookie
+ * @returns {Record<string, string>}
+ */
+export function parseCookieMap(cookie) {
+  /** @type {Record<string, string>} */
+  const map = {};
+  if (typeof cookie !== 'string' || !cookie) return map;
+  for (const part of cookie.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (!key) continue;
+    map[key] = val;
+  }
+  return map;
+}
+
+/**
+ * Serialize a cookie map back to a Cookie header, filtering out identity cookies.
+ * @param {Record<string, string>} map
+ * @returns {string}
+ */
+export function serializeCookieMap(map) {
+  return Object.entries(map)
+    .filter(([key, value]) => key && !IDENTITY_SET.has(key.toLowerCase()) && value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => `${key}=${value}`)
+    .join('; ');
 }
 
 /**
@@ -125,16 +173,20 @@ export function parseSetCookie(headers) {
 /**
  * Build the anonymous Cookie header.
  *
- * `buvid3` / `b_nut` come from the first request to B站 (Set-Cookie);
- * `buvid4` / `_uuid` / `buvid_fp` are generated locally. Only these five
- * whitelisted keys are emitted, so identity cookies can never leak.
+ * `buvid3` / `buvid4` / `b_nut` / `bili_ticket` / `bili_ticket_expires` come from
+ * upstream bootstrap when available; missing fields are generated locally.
+ * Identity cookies are never emitted.
  *
  * @param {Record<string, string>} [harvested]
- * @param {{now?: number, rng?: () => number}} [options]
+ * @param {{now?: number, nowMs?: number, rng?: () => number}} [options]
  * @returns {string}
  */
 export function buildCookie(harvested = {}, options = {}) {
-  const { now = Math.floor(Date.now() / 1000), rng = Math.random } = options;
+  const {
+    now = Math.floor(Date.now() / 1000),
+    nowMs = now * 1000,
+    rng = Math.random,
+  } = options;
   const generated = generateDeviceFingerprint(rng);
   const pairs = [
     ['buvid3', harvested.buvid3 || generated.buvid3],
@@ -142,6 +194,9 @@ export function buildCookie(harvested = {}, options = {}) {
     ['buvid4', harvested.buvid4 || generated.buvid4],
     ['_uuid', harvested._uuid || generated._uuid],
     ['buvid_fp', harvested.buvid_fp || generated.buvid_fp],
+    ['b_lsid', harvested.b_lsid || genBLsid(nowMs, rng)],
+    ['bili_ticket', harvested.bili_ticket],
+    ['bili_ticket_expires', harvested.bili_ticket_expires],
   ];
   return pairs
     .filter(([, value]) => value !== undefined && value !== null && value !== '')
@@ -211,6 +266,31 @@ export function buildNavHeaders(ctx = {}) {
     'sec-fetch-site': 'none',
     'sec-fetch-user': '?1',
     'upgrade-insecure-requests': '1',
+    'user-agent': USER_AGENT,
+  };
+}
+
+/**
+ * Headers for in-page XHR requests such as `finger/spi` and `GenWebTicket`.
+ * @param {{cookie?: string, origin?: string, referer?: string}} [ctx]
+ * @returns {Record<string, string>}
+ */
+export function buildXhrHeaders(ctx = {}) {
+  const { cookie = '', origin = ORIGIN_WWW, referer = `${ORIGIN_WWW}/` } = ctx;
+  return {
+    accept: '*/*',
+    'accept-language': ACCEPT_LANGUAGE,
+    cookie,
+    dnt: '1',
+    origin,
+    priority: 'u=1, i',
+    referer,
+    'sec-ch-ua': SEC_CH_UA,
+    'sec-ch-ua-mobile': SEC_CH_UA_MOBILE,
+    'sec-ch-ua-platform': SEC_CH_UA_PLATFORM,
+    'sec-fetch-dest': 'empty',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-site': 'same-site',
     'user-agent': USER_AGENT,
   };
 }

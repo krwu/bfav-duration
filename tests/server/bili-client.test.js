@@ -1,7 +1,15 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createBiliClient, BiliApiError, DEFAULT_LIMITS } from '../../server/bili-client.js';
+import {
+  createBiliClient,
+  BiliApiError,
+  DEFAULT_LIMITS,
+  SPI_URL,
+  isRiskControlCode,
+  isRiskControlError,
+} from '../../server/bili-client.js';
+import { GEN_WEB_TICKET_URL } from '../../shared/bili-ticket.js';
 
 const readFixture = (name) =>
   JSON.parse(readFileSync(join(process.cwd(), 'tests/fixtures', name), 'utf8'));
@@ -10,6 +18,8 @@ const foldersSample = readFixture('folders.json');
 const mediaSample = readFixture('resource-list-p1.json');
 const pagelistSample = readFixture('pagelist.json');
 const initSample = readFixture('init-set-cookie.json');
+const spiSample = readFixture('finger-spi.json');
+const ticketSample = readFixture('gen-web-ticket.json');
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -52,111 +62,145 @@ const COOKIE = 'buvid3=X; b_nut=1; buvid4=Y; _uuid=Z; buvid_fp=W';
 
 afterEach(() => vi.restoreAllMocks());
 
-describe('transport limits', () => {
-  it('allows enough time for cross-region B站 calls', () => {
-    // 8s was too aggressive for a global-region function reaching a CN site.
+describe('transport limits & risk-control helpers', () => {
+  it('allows enough time for cross-region B站 calls and keeps default retries conservative', () => {
     expect(DEFAULT_LIMITS.timeoutMs).toBe(15000);
+    expect(DEFAULT_LIMITS.retries).toBe(1);
+  });
+
+  it('classifies HTTP 412/429 and business -352/-412 as risk control', () => {
+    for (const code of [412, 429, -352, -412]) {
+      expect(isRiskControlCode(code)).toBe(true);
+    }
+    for (const code of [200, 403, 404, 500, -404, -101, 'network']) {
+      expect(isRiskControlCode(code)).toBe(false);
+    }
+    expect(isRiskControlError(new BiliApiError('media', 412, 'HTTP 412', { riskControl: true }))).toBe(true);
+    expect(isRiskControlError(new BiliApiError('media', -404, 'missing'))).toBe(false);
   });
 });
 
-describe('bootstrap — anonymous device cookie from the first B站 request', () => {
-  it('requests the space page with nav headers and harvests buvid3/b_nut', async () => {
-    const { client, calls } = clientWith([initResponse()]);
+describe('bootstrap — full anonymous session (home -> finger/spi -> GenWebTicket)', () => {
+  it('fetches www.bilibili.com, finger/spi, and GenWebTicket in order and builds full cookie', async () => {
+    const { client, calls } = clientWith([
+      initResponse(),
+      jsonResponse(spiSample),
+      jsonResponse(ticketSample),
+    ]);
     const cookie = await client.bootstrap(100000001);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe('https://space.bilibili.com/100000001');
+    expect(calls).toHaveLength(3);
+    expect(calls[0].url).toBe('https://www.bilibili.com/');
     expect(calls[0].init.method).toBe('GET');
     expect(calls[0].init.headers['sec-fetch-dest']).toBe('document');
     expect(calls[0].init.headers['user-agent']).toContain('Chrome/157.0.8103.79');
-    expect(cookie).toContain(`buvid3=${'DEADBEEF-0000-1111-2222-3333333333334444444infoc'}`);
+
+    expect(calls[1].url).toBe(SPI_URL);
+    expect(calls[1].init.method).toBe('GET');
+    expect(calls[1].init.headers.origin).toBe('https://www.bilibili.com');
+    expect(calls[1].init.headers.cookie).toContain('buvid3=DEADBEEF-0000-1111-2222-3333333333334444444infoc');
+
+    expect(calls[2].url.startsWith(`${GEN_WEB_TICKET_URL}?`)).toBe(true);
+    expect(calls[2].init.method).toBe('POST');
+    expect(calls[2].init.headers.cookie).toContain(`buvid3=${spiSample.data.b_3}`);
+
+    expect(cookie).toContain(`buvid3=${spiSample.data.b_3}`);
+    expect(cookie).toContain(`buvid4=${spiSample.data.b_4}`);
     expect(cookie).toContain('b_nut=1700000000');
-    expect(cookie).toContain('buvid4=');
     expect(cookie).toContain('_uuid=');
     expect(cookie).toContain('buvid_fp=');
+    expect(cookie).toContain('b_lsid=');
+    expect(cookie).toContain(`bili_ticket=${ticketSample.data.ticket}`);
+    expect(cookie).toContain('bili_ticket_expires=1700259200');
   });
 
-  it('uses the space root when no mid is known', async () => {
-    const { client, calls } = clientWith([initResponse()]);
-    await client.bootstrap(null);
-    expect(calls[0].url).toBe('https://space.bilibili.com/');
-  });
-
-  it('falls back to locally generated fingerprints when no Set-Cookie is returned', async () => {
-    const { client } = clientWith([new Response('<html></html>')]);
-    const cookie = await client.bootstrap(null);
-    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
-  });
-
-  it('falls back to get("set-cookie") when getSetCookie is unavailable', async () => {
-    const fakeResponse = {
-      ok: true,
-      status: 200,
-      headers: { get: (name) => (name === 'set-cookie' ? initSample.combined : null) },
-    };
-    const { client } = clientWith([fakeResponse]);
-    const cookie = await client.bootstrap(1);
-    expect(cookie).toContain('b_nut=1700000000');
-  });
-
-  // Regression: the init request commonly returns a captcha / risk-control
-  // page (HTTP 412) for datacenter IPs. Its ONLY purpose is harvesting
-  // Set-Cookie, so a non-2xx status must NOT abort the whole request.
-  it('tolerates a 412 init response and still harvests Set-Cookie', async () => {
-    const response = new Response('<html>验证码</html>', {
+  it('tolerates a 412 home response, harvests Set-Cookie, and continues without tripping risk control', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const home412 = new Response('<html>验证码</html>', {
       status: 412,
       headers: initSample.setCookie.map((line) => ['set-cookie', line]),
     });
-    const { client, calls } = clientWith([response]);
-    const cookie = await client.bootstrap(100000001);
-    expect(cookie).toContain('buvid3=DEADBEEF-0000-1111-2222-3333333333334444444infoc');
-    expect(cookie).toContain('b_nut=1700000000');
-    expect(calls).toHaveLength(1);
-  });
-
-  it('degrades to local fingerprints on a 403 with no Set-Cookie', async () => {
-    const { client, calls } = clientWith([new Response('', { status: 403 })]);
-    const cookie = await client.bootstrap(null);
-    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
-    expect(calls).toHaveLength(1);
-  });
-
-  it('still treats a 412 on a JSON API as a fatal error (unaffected)', async () => {
     const { client, calls } = clientWith([
-      new Response('', { status: 412 }),
-      new Response('', { status: 412 }),
+      home412,
+      jsonResponse(spiSample),
+      jsonResponse(ticketSample),
+    ]);
+    const cookie = await client.bootstrap(100000001);
+    expect(calls).toHaveLength(3);
+    expect(cookie).toContain(`buvid3=${spiSample.data.b_3}`);
+    expect(cookie).toContain(`bili_ticket=${ticketSample.data.ticket}`);
+    expect(spy).toHaveBeenCalledWith(
+      expect.stringContaining('bootstrap home degraded'),
+      expect.stringContaining('412'),
+    );
+  });
+
+  it('falls back to locally generated fingerprints when home/spi/ticket have non-risk failures', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { client, calls } = clientWith([
+      new Error('ECONNRESET'),
+      new Response('<html>bad</html>', { status: 502 }),
+      new Response('<html>bad</html>', { status: 500 }),
+    ]);
+    const cookie = await client.bootstrap(null);
+    expect(calls).toHaveLength(3);
+    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
+    expect(cookie).toContain('b_lsid=');
+    expect(cookie).not.toContain('bili_ticket=');
+    expect(cookie.split('; ')).toHaveLength(6);
+  });
+
+  it('throws a risk-control error when finger/spi returns HTTP 412 without retrying', async () => {
+    const { client, calls } = clientWith([
+      initResponse(),
       new Response('', { status: 412 }),
     ]);
-    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+    await expect(client.bootstrap(1)).rejects.toMatchObject({
       name: 'BiliApiError',
-      stage: 'folders',
+      stage: 'spi',
       code: 412,
+      isRiskControl: true,
+    });
+    expect(calls).toHaveLength(2);
+  });
+
+  it('throws a risk-control error when GenWebTicket returns -352 without retrying', async () => {
+    const { client, calls } = clientWith([
+      initResponse(),
+      jsonResponse(spiSample),
+      jsonResponse({ code: -352, message: '风控' }),
+    ]);
+    await expect(client.bootstrap(1)).rejects.toMatchObject({
+      name: 'BiliApiError',
+      stage: 'web-ticket',
+      code: -352,
+      isRiskControl: true,
     });
     expect(calls).toHaveLength(3);
   });
 
-  // The init request is best-effort: on platforms whose egress IP is blocked
-  // by B站, it must degrade to locally generated fingerprints instead of
-  // failing the whole feature. It is attempted only once (short timeout).
-  it('degrades to local fingerprints when the init request cannot connect', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { client, calls } = clientWith([new Error('ECONNRESET')]);
-    const cookie = await client.bootstrap(100000001);
-    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
-    expect(cookie.split('; ')).toHaveLength(5);
-    expect(calls).toHaveLength(1);
-    // A safe diagnostic (no cookies/credentials) must be emitted for the log.
-    expect(spy).toHaveBeenCalledWith(
-      expect.stringContaining('bootstrap unavailable'),
-      expect.stringContaining('ECONNRESET'),
-    );
+  it('refreshWebTicket updates bili_ticket on an existing cookie and throws on risk control', async () => {
+    const { client } = clientWith([
+      jsonResponse(ticketSample),
+      new Response('', { status: 429 }),
+    ]);
+    const refreshed = await client.refreshWebTicket('buvid3=X; bili_ticket=OLD; bili_ticket_expires=1');
+    expect(refreshed).toContain(`bili_ticket=${ticketSample.data.ticket}`);
+    expect(refreshed).toContain('bili_ticket_expires=1700259200');
+    await expect(client.refreshWebTicket(refreshed)).rejects.toMatchObject({
+      stage: 'web-ticket',
+      code: 429,
+      isRiskControl: true,
+    });
   });
 
-  it('still harvests cookies after a successful single init attempt', async () => {
-    const { client, calls } = clientWith([initResponse()]);
-    const cookie = await client.bootstrap(1);
-    expect(cookie).toContain('b_nut=1700000000');
+  it('still treats a 412 on a JSON API as a fatal risk-control error with ZERO retries', async () => {
+    const { client, calls } = clientWith([new Response('', { status: 412 })]);
+    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+      name: 'BiliApiError',
+      stage: 'folders',
+      code: 412,
+      isRiskControl: true,
+    });
     expect(calls).toHaveLength(1);
   });
 });
@@ -219,14 +263,34 @@ describe('fetchFolders — contract-consistent parsing', () => {
     expect(result.folders[0]).toEqual({ mediaId: 7, fid: null, title: '', mediaCount: 0 });
   });
 
-  it('retries HTTP 412 then reports the folders stage', async () => {
+  it('never retries HTTP 412 or HTTP 429 and marks them as risk control', async () => {
+    for (const status of [412, 429]) {
+      const { client, calls } = clientWith([new Response('', { status })]);
+      await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+        stage: 'folders',
+        code: status,
+        isRiskControl: true,
+      });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('retries HTTP 5xx up to retries+1 attempts, but never retries 403/404', async () => {
     const { client, calls } = clientWith([
-      new Response('', { status: 412 }),
-      new Response('', { status: 412 }),
-      new Response('', { status: 412 }),
+      new Response('', { status: 503 }),
+      jsonResponse(foldersSample),
     ]);
-    await expect(client.fetchFolders(1, COOKIE)).rejects.toMatchObject({ stage: 'folders', code: 412 });
-    expect(calls).toHaveLength(3);
+    const result = await client.fetchFolders(1, COOKIE);
+    expect(result.count).toBe(2);
+    expect(calls).toHaveLength(2);
+
+    const notFound = clientWith([new Response('', { status: 404 })]);
+    await expect(notFound.client.fetchFolders(1, COOKIE)).rejects.toMatchObject({
+      stage: 'folders',
+      code: 404,
+      isRiskControl: false,
+    });
+    expect(notFound.calls).toHaveLength(1);
   });
 
   it('rejects a non-JSON success response', async () => {
@@ -335,12 +399,12 @@ describe('fetchFirstPartDuration — P1 duration from pagelist', () => {
   });
 
   it('rejects after network retries', async () => {
-    const { client, calls } = clientWith([new Error('timeout'), new Error('timeout'), new Error('timeout')]);
+    const { client, calls } = clientWith([new Error('timeout'), new Error('timeout')]);
     await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
       stage: 'pagelist',
       code: 'network',
     });
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
   });
 });
 

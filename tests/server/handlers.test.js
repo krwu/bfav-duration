@@ -10,6 +10,9 @@ import {
 } from '../../server/handlers.js';
 import { BiliApiError, createBiliClient } from '../../server/bili-client.js';
 import { createRateLimiter } from '../../server/rate-limit.js';
+import { createRiskBreaker, RISK_MESSAGE } from '../../server/risk-breaker.js';
+import { createAnonSessionCache } from '../../server/anon-session.js';
+import { WEB_TICKET_REFRESH_SECONDS } from '../../shared/bili-ticket.js';
 import {
   TICKET_COOKIE_NAME,
   createTicketPayload,
@@ -97,7 +100,13 @@ describe('handleSpeed', () => {
 describe('handleTicket', () => {
   it('issues an HttpOnly session cookie for a first visit', async () => {
     const rateLimiter = createRateLimiter();
-    const res = await handleTicket(request('/api/ticket'), { now: () => NOW, rateLimiter, randomBytes: fixedBytes });
+    const riskBreaker = createRiskBreaker();
+    const res = await handleTicket(request('/api/ticket'), {
+      now: () => NOW,
+      rateLimiter,
+      riskBreaker,
+      randomBytes: fixedBytes,
+    });
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
     const setCookie = res.headers.get('set-cookie');
@@ -106,8 +115,9 @@ describe('handleTicket', () => {
     await expect(res.json()).resolves.toEqual({
       ok: true,
       reused: false,
-      expiresAt: NOW + 30 * 60 * 1000,
+      expiresAt: NOW + 60 * 60 * 1000,
       remainingRuns: 5,
+      riskBlocked: false,
     });
     const token = setCookie.split(';')[0].split('=').slice(1).join('=');
     const verified = await verifyTicket(token, resolveSecret(), NOW);
@@ -115,10 +125,28 @@ describe('handleTicket', () => {
     expect(verified.payload.id).toBe('0102030405060708090a0b0c0d0e0f10');
   });
 
+  it('reports riskBlocked: true and riskRetryAfter when global breaker is active', async () => {
+    const riskBreaker = createRiskBreaker();
+    await riskBreaker.trip(NOW);
+    const res = await handleTicket(request('/api/ticket'), {
+      now: () => NOW + 120_000,
+      rateLimiter: createRateLimiter(),
+      riskBreaker,
+      randomBytes: fixedBytes,
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: true,
+      riskBlocked: true,
+      riskRetryAfter: 480,
+    });
+  });
+
   it('omits Secure on plain http (local dev)', async () => {
     const res = await handleTicket(new Request('http://localhost:8787/api/ticket'), {
       now: () => NOW,
       rateLimiter: createRateLimiter(),
+      riskBreaker: createRiskBreaker(),
     });
     expect(res.headers.get('set-cookie')).not.toContain('Secure');
   });
@@ -128,12 +156,17 @@ describe('handleTicket', () => {
     const res = await handleTicket(request('/api/ticket', a.headers), a.deps);
     expect(res.status).toBe(200);
     expect(res.headers.get('set-cookie')).toBeNull();
-    await expect(res.json()).resolves.toMatchObject({ ok: true, reused: true, remainingRuns: 3 });
+    await expect(res.json()).resolves.toMatchObject({
+      ok: true,
+      reused: true,
+      remainingRuns: 3,
+      riskBlocked: false,
+    });
   });
 
   it('issues a new ticket for an expired or tampered cookie', async () => {
     const expired = await authed();
-    const later = { ...expired.deps, now: () => NOW + 31 * 60 * 1000 };
+    const later = { ...expired.deps, now: () => NOW + 61 * 60 * 1000 };
     const res1 = await handleTicket(request('/api/ticket', expired.headers), later);
     expect(res1.headers.get('set-cookie')).toContain('fav_ticket=');
     expect((await res1.json()).reused).toBe(false);
@@ -147,7 +180,7 @@ describe('handleTicket', () => {
 
   it('limits new tickets per IP with a 429 and Retry-After', async () => {
     const rateLimiter = createRateLimiter();
-    const deps = { now: () => NOW, rateLimiter };
+    const deps = { now: () => NOW, rateLimiter, riskBreaker: createRiskBreaker() };
     for (let i = 0; i < 5; i += 1) {
       const ok = await handleTicket(request('/api/ticket', { 'cf-connecting-ip': '9.9.9.9' }), deps);
       expect(ok.status).toBe(200);
@@ -192,7 +225,7 @@ describe('ticket guard (all proxy endpoints)', () => {
     const a = await authed();
     const res = await handler(request(path, a.headers), {
       ...a.deps,
-      now: () => NOW + 31 * 60 * 1000,
+      now: () => NOW + 61 * 60 * 1000,
       client: fakeFoldersClient(),
     });
     expect(res.status).toBe(403);
@@ -209,7 +242,13 @@ describe('ticket guard (all proxy endpoints)', () => {
     const payload = createTicketPayload({ now: NOW, randomBytes: fixedBytes });
     const token = await signTicket(payload, 'env-secret');
     const headers = { cookie: `${TICKET_COOKIE_NAME}=${token}` };
-    const deps = { now: () => NOW, rateLimiter: createRateLimiter(), client: fakeFoldersClient() };
+    const deps = {
+      now: () => NOW,
+      rateLimiter: createRateLimiter(),
+      riskBreaker: createRiskBreaker(),
+      anonSessionCache: createAnonSessionCache(),
+      client: fakeFoldersClient(),
+    };
     expect((await handleFolders(request('/api/folders?mid=1', headers), deps)).status).toBe(403);
     const ok = await handleFolders(request('/api/folders?mid=1', headers), {
       ...deps,
@@ -292,10 +331,38 @@ describe('handleFolders', () => {
     expect(client.fetchFolders).toHaveBeenCalledWith(100000001, cookie);
   });
 
+  it('reuses instance anonSessionCache across requests and refreshes bili_ticket near expiry', async () => {
+    const nearExp = Math.floor(NOW / 1000) + WEB_TICKET_REFRESH_SECONDS - 10;
+    const client = fakeFoldersClient({
+      bootstrap: vi.fn(async () => `buvid3=CACHED; bili_ticket=T1; bili_ticket_expires=${nearExp + 1000}`),
+      refreshWebTicket: vi.fn(async () => `buvid3=CACHED; bili_ticket=T2; bili_ticket_expires=${nearExp + 5000}`),
+    });
+    const anonSessionCache = createAnonSessionCache();
+    const a = await authed({ deps: { client, anonSessionCache } });
+
+    const first = await handleFolders(request('/api/folders?mid=1', a.headers), a.deps);
+    expect(first.status).toBe(200);
+    expect(client.bootstrap).toHaveBeenCalledTimes(1);
+
+    // Second request (new user, no session header) reuses cached cookie without bootstrap.
+    const second = await handleFolders(request('/api/folders?mid=2', a.headers), a.deps);
+    expect(second.status).toBe(200);
+    expect(client.bootstrap).toHaveBeenCalledTimes(1);
+    expect(client.refreshWebTicket).not.toHaveBeenCalled();
+
+    // Advance clock near ticket expiry -> refreshes bili_ticket instead of full bootstrap.
+    const third = await handleFolders(request('/api/folders?mid=3', a.headers), {
+      ...a.deps,
+      now: () => NOW + 1000 * 1000,
+    });
+    expect(third.status).toBe(200);
+    expect(client.refreshWebTicket).toHaveBeenCalledTimes(1);
+  });
+
   it('logs a safe diagnostic on upstream failure', async () => {
     const client = fakeFoldersClient({
       fetchFolders: vi.fn(async () => {
-        throw new BiliApiError('folders', -352, '风控校验失败');
+        throw new BiliApiError('folders', -404, '啥都木有');
       }),
     });
     await call(handleFolders, '/api/folders?mid=1', { deps: { client } });
@@ -306,19 +373,52 @@ describe('handleFolders', () => {
     expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('SESSDATA');
   });
 
-  it('maps an upstream BiliApiError to 502 with the stage/code (and still counts the lookup)', async () => {
-    const client = fakeFoldersClient({
+  it('maps non-risk BiliApiError to 502 and risk-control error to 503 global 10-min cooldown', async () => {
+    const nonRiskClient = fakeFoldersClient({
       fetchFolders: vi.fn(async () => {
-        throw new BiliApiError('folders', -352, '风控校验失败');
+        throw new BiliApiError('folders', -404, '啥都木有');
       }),
     });
-    const res = await call(handleFolders, '/api/folders?mid=1', { deps: { client } });
-    expect(res.status).toBe(502);
-    expect(cookieFrom(res)).toContain('fav_ticket=');
-    await expect(res.json()).resolves.toMatchObject({
+    const res502 = await call(handleFolders, '/api/folders?mid=1', { deps: { client: nonRiskClient } });
+    expect(res502.status).toBe(502);
+    expect(cookieFrom(res502)).toContain('fav_ticket=');
+    await expect(res502.json()).resolves.toMatchObject({
       ok: false,
-      error: { stage: 'folders', code: -352 },
+      error: { stage: 'folders', code: -404 },
     });
+
+    const riskClient = fakeFoldersClient({
+      fetchFolders: vi.fn(async () => {
+        throw new BiliApiError('folders', -352, '风控校验失败', { riskControl: true });
+      }),
+    });
+    const riskBreaker = createRiskBreaker();
+    const anonSessionCache = createAnonSessionCache();
+    anonSessionCache.set('buvid3=OLD', NOW);
+    const res503 = await call(handleFolders, '/api/folders?mid=1', {
+      deps: { client: riskClient, riskBreaker, anonSessionCache },
+    });
+    expect(res503.status).toBe(503);
+    expect(res503.headers.get('retry-after')).toBe('600');
+    await expect(res503.json()).resolves.toMatchObject({
+      ok: false,
+      error: {
+        stage: 'risk-control',
+        code: 'upstream-risk-control',
+        message: RISK_MESSAGE,
+        retryAfter: 600,
+      },
+    });
+    expect(anonSessionCache.get(NOW)).toBeNull();
+
+    // Another user is immediately blocked without calling Bilibili or consuming quota.
+    const otherClient = fakeFoldersClient();
+    const otherRes = await call(handleFolders, '/api/folders?mid=2', {
+      deps: { client: otherClient, riskBreaker },
+    });
+    expect(otherRes.status).toBe(503);
+    expect(otherClient.bootstrap).not.toHaveBeenCalled();
+    expect(otherClient.fetchFolders).not.toHaveBeenCalled();
   });
 
   it('maps an unexpected error to 500', async () => {
@@ -369,7 +469,7 @@ describe('handleMediaPage', () => {
     expect(payload.runs).toEqual([NOW]);
     expect(payload.runMedia).toBe(900000001);
     expect(payload.runId).toMatch(/^[0-9a-f]{32}$/);
-    expect(payload.runExp).toBe(NOW + 10 * 60 * 1000);
+    expect(payload.runExp).toBe(NOW + 20 * 60 * 1000);
   });
 
   it('pn>1 without a run is a 403 (stage run) and never reaches Bilibili', async () => {
@@ -428,14 +528,19 @@ describe('handleMediaPage', () => {
     expect(res.status).toBe(429);
   });
 
-  it('maps code != 0 from the transport client to 502', async () => {
+  it('maps risk-control code (-352) to 503 and trips global cooldown', async () => {
     const fetchImpl = vi.fn(async () => jsonHttp({ code: -352, message: '风控', ttl: 1, data: null }));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
+    const riskBreaker = createRiskBreaker();
     const res = await call(handleMediaPage, '/api/media-page?mediaId=1&pn=1', {
-      deps: { client, ...localDeps },
+      deps: { client, riskBreaker, ...localDeps },
     });
-    expect(res.status).toBe(502);
-    await expect(res.json()).resolves.toMatchObject({ ok: false, error: { stage: 'media', code: -352 } });
+    expect(res.status).toBe(503);
+    await expect(res.json()).resolves.toMatchObject({
+      ok: false,
+      error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_MESSAGE },
+    });
+    expect((await riskBreaker.check(NOW)).blocked).toBe(true);
   });
 
   it('maps -404 to 502', async () => {
@@ -568,7 +673,13 @@ describe('ticket -> media-page -> part-duration (cookie hand-off, as the browser
       fetchMediaPage: vi.fn(async () => ({ info: {}, medias: [], hasMore: false })),
       fetchFirstPartDuration: vi.fn(async () => 7),
     };
-    const deps = { now: () => NOW, rateLimiter: createRateLimiter(), client };
+    const deps = {
+      now: () => NOW,
+      rateLimiter: createRateLimiter(),
+      riskBreaker: createRiskBreaker(),
+      anonSessionCache: createAnonSessionCache(),
+      client,
+    };
 
     const t = await handleTicket(request('/api/ticket'), deps);
     let cookie = cookieFrom(t);
@@ -608,7 +719,7 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
   it('/api/ticket wrapper issues a ticket', async () => {
     const res = await ticketOnGet({
       request: request('/api/ticket'),
-      deps: { now: () => NOW, rateLimiter: createRateLimiter() },
+      deps: { now: () => NOW, rateLimiter: createRateLimiter(), riskBreaker: createRiskBreaker() },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get('set-cookie')).toContain('fav_ticket=');

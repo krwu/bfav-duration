@@ -97,7 +97,8 @@ describe('Git-based one-click deploy configuration', () => {
     expect(source).toContain("path === '/api/media-page'");
     expect(source).toContain("path === '/api/part-duration'");
     expect(source).not.toContain('/api/summary');
-    expect(source).toContain('localSessionOnly: true');
+    expect(source).not.toContain('localSessionOnly: true');
+    expect(source).toContain('resolveKvRiskBreaker');
     expect(source).toContain('retries: 0');
     expect(source).toContain('timeoutMs: 8000');
   });
@@ -111,7 +112,8 @@ describe('Git-based one-click deploy configuration', () => {
     }
     expect(source).not.toContain('/api/summary');
     expect(source).toContain('env.ASSETS.fetch');
-    expect(source).toContain('localSessionOnly: true');
+    expect(source).not.toContain('localSessionOnly: true');
+    expect(source).toContain('createCacheApiBreakerStore');
   });
 
   it('wrangler.jsonc serves dist as an SPA and runs the Worker first for /api/*', () => {

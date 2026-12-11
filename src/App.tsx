@@ -1,8 +1,16 @@
 import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
 import { createInitialState, reducer, type Folder } from './reducer';
-import { loadValues, saveValues } from './storage';
+import {
+  clearRiskBlockedUntil,
+  loadCachedFolders,
+  loadRiskBlockedUntil,
+  loadValues,
+  saveCachedFolders,
+  saveRiskBlockedUntil,
+  saveValues,
+} from './storage';
 import { resolveSubmission } from './input';
-import { acquireTicket, getFolders } from './api';
+import { acquireTicket, getFolders, isRiskControlError, RISK_LIMIT_MESSAGE } from './api';
 import { collectSummary } from './collect-summary';
 import { sourceLabel } from './format';
 
@@ -10,15 +18,41 @@ const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : '请求失败，请稍后重试';
 
 export default function App() {
-  const [state, dispatch] = useReducer(reducer, undefined, () => createInitialState(loadValues()));
+  const [state, dispatch] = useReducer(reducer, undefined, () =>
+    createInitialState({ ...loadValues(), riskBlockedUntil: loadRiskBlockedUntil() }),
+  );
   const [fieldError, setFieldError] = useState<string | null>(null);
   const runIdRef = useRef(0);
+  const isRiskBlocked = state.riskBlockedUntil !== null && state.riskBlockedUntil > Date.now();
 
-  // Pre-fetch the visit ticket cookie. Best-effort: the API layer also fetches
-  // one on demand if a request is rejected for a missing/expired ticket.
+  // Pre-fetch the visit ticket cookie and sync global risk-control status.
   useEffect(() => {
-    acquireTicket().catch(() => undefined);
+    acquireTicket()
+      .then((res) => {
+        if (res.riskBlocked) {
+          const until = Date.now() + (res.riskRetryAfter && res.riskRetryAfter > 0 ? res.riskRetryAfter * 1000 : 10 * 60 * 1000);
+          saveRiskBlockedUntil(until);
+          dispatch({ type: 'SET_RISK_BLOCKED', until });
+        }
+      })
+      .catch(() => undefined);
   }, []);
+
+  // Automatically unlock the UI when the 10-minute cooldown expires.
+  useEffect(() => {
+    if (state.riskBlockedUntil === null) return undefined;
+    const remaining = state.riskBlockedUntil - Date.now();
+    if (remaining <= 0) {
+      clearRiskBlockedUntil();
+      dispatch({ type: 'SET_RISK_BLOCKED', until: null });
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      clearRiskBlockedUntil();
+      dispatch({ type: 'SET_RISK_BLOCKED', until: null });
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [state.riskBlockedUntil]);
 
   // Persist mid / folder id / the multi-part toggle so returning users are
   // prefilled. Best-effort: storage.ts swallows private-mode errors.
@@ -37,6 +71,7 @@ export default function App() {
 
   async function submitMid(event: FormEvent) {
     event.preventDefault();
+    if (isRiskBlocked) return;
     const submission = resolveSubmission(state.midInput, 'mid');
     if (!submission.ok) {
       setFieldError(submission.message);
@@ -45,14 +80,29 @@ export default function App() {
     setFieldError(null);
     saveValues({ mid: submission.normalized });
     dispatch({ type: 'SUBMIT_MID', mid: submission.mid });
+
+    const cached = loadCachedFolders(submission.mid);
+    if (cached !== null) {
+      if (cached.length === 0) {
+        dispatch({ type: 'FOLDERS_FAIL', message: '该用户没有公开收藏夹' });
+        return;
+      }
+      dispatch({ type: 'FOLDERS_OK', folders: cached, session: state.session });
+      return;
+    }
+
     try {
       const { folders, session } = await getFolders(submission.mid);
       if (folders.length === 0) {
         dispatch({ type: 'FOLDERS_FAIL', message: '该用户没有公开收藏夹' });
         return;
       }
+      saveCachedFolders(submission.mid, folders);
       dispatch({ type: 'FOLDERS_OK', folders, session });
     } catch (error) {
+      if (isRiskControlError(error)) {
+        dispatch({ type: 'SET_RISK_BLOCKED', until: error.blockedUntil });
+      }
       dispatch({ type: 'FOLDERS_FAIL', message: messageOf(error) });
     }
   }
@@ -78,7 +128,7 @@ export default function App() {
   }
 
   async function start() {
-    if (state.mediaId === null) return;
+    if (state.mediaId === null || isRiskBlocked) return;
     const runId = runIdRef.current + 1;
     runIdRef.current = runId;
     dispatch({ type: 'START' });
@@ -101,6 +151,9 @@ export default function App() {
       dispatch({ type: 'SUMMARY_OK', summary });
     } catch (error) {
       if (runIdRef.current !== runId) return;
+      if (isRiskControlError(error)) {
+        dispatch({ type: 'SET_RISK_BLOCKED', until: error.blockedUntil });
+      }
       dispatch({ type: 'SUMMARY_FAIL', message: messageOf(error) });
     }
   }
@@ -121,6 +174,12 @@ export default function App() {
       </header>
 
       <main>
+        {isRiskBlocked && (
+          <section className="risk-banner" role="alert">
+            {RISK_LIMIT_MESSAGE}
+          </section>
+        )}
+
         {state.step === 'input' && (
           <section className="card">
             <div className="segmented" role="tablist" aria-label="输入方式">
@@ -170,7 +229,7 @@ export default function App() {
                   ? '可填入用户个人空间链接或用户 UID。输入会被记住，下次自动填充。'
                   : '可填入收藏夹链接或收藏夹 ID。'}
               </p>
-              <button className="primary" type="submit">
+              <button className="primary" type="submit" disabled={isRiskBlocked}>
                 {isMid ? '查询收藏夹' : '下一步'}
               </button>
             </form>
@@ -229,7 +288,7 @@ export default function App() {
                 <small>关闭时，多 P 视频只计入第 1P 的时长</small>
               </span>
             </label>
-            <button className="primary" type="button" onClick={start}>
+            <button className="primary" type="button" onClick={start} disabled={isRiskBlocked}>
               开始统计
             </button>
             <button
@@ -288,6 +347,7 @@ export default function App() {
           <ResultView
             summary={state.summary}
             mediaId={state.mediaId}
+            disabled={isRiskBlocked}
             onRetry={start}
             onChange={() => {
               abandonInFlight();
@@ -314,11 +374,13 @@ export default function App() {
 function ResultView({
   summary,
   mediaId,
+  disabled,
   onRetry,
   onChange,
 }: {
   summary: NonNullable<ReturnType<typeof createInitialState>['summary']>;
   mediaId: number | null;
+  disabled: boolean;
   onRetry: () => void;
   onChange: () => void;
 }) {
@@ -372,7 +434,7 @@ function ResultView({
       </section>
 
       <section className="card actions">
-        <button className="primary" type="button" onClick={onRetry}>
+        <button className="primary" type="button" onClick={onRetry} disabled={disabled}>
           重新统计
         </button>
         <button className="ghost" type="button" onClick={onChange}>

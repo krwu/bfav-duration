@@ -1,20 +1,55 @@
 import {
-  ORIGIN_SPACE,
+  ORIGIN_WWW,
   buildApiHeaders,
   buildNavHeaders,
+  buildXhrHeaders,
   buildCookie,
+  parseCookieMap,
   parseSetCookie,
+  serializeCookieMap,
 } from '../shared/fingerprint.js';
+import {
+  GEN_WEB_TICKET_URL,
+  WEB_TICKET_KEY_ID,
+  parseWebTicket,
+  webTicketHexSign,
+} from '../shared/bili-ticket.js';
 import { biliUrl } from '../shared/bili-query.js';
+
+export const SPI_URL = 'https://api.bilibili.com/x/frontend/finger/spi';
+export const RISK_HTTP_STATUSES = new Set([412, 429]);
+export const RISK_BILI_CODES = new Set([-352, -412]);
+
+/**
+ * Check whether an HTTP status or Bilibili business code indicates upstream risk control.
+ * @param {unknown} code
+ * @returns {boolean}
+ */
+export function isRiskControlCode(code) {
+  return typeof code === 'number' && (RISK_HTTP_STATUSES.has(code) || RISK_BILI_CODES.has(code));
+}
 
 /** Structured upstream error, safe to map to an HTTP response. */
 export class BiliApiError extends Error {
-  constructor(stage, code, message) {
+  /**
+   * @param {string} stage
+   * @param {number|string} code
+   * @param {string} message
+   * @param {{riskControl?: boolean, httpStatus?: number|null}} [meta]
+   */
+  constructor(stage, code, message, meta = {}) {
     super(String(message));
     this.name = 'BiliApiError';
     this.stage = stage;
     this.code = code;
+    this.isRiskControl = Boolean(meta.riskControl);
+    this.httpStatus = meta.httpStatus ?? null;
   }
+}
+
+/** @param {unknown} error @returns {error is BiliApiError} */
+export function isRiskControlError(error) {
+  return error instanceof BiliApiError && error.isRiskControl === true;
 }
 
 export const DEFAULT_LIMITS = Object.freeze({
@@ -23,7 +58,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxMedias: 2000,
   /** Cross-region (global) functions reaching a CN site need more headroom. */
   timeoutMs: 15000,
-  retries: 2,
+  retries: 1,
 });
 
 /**
@@ -49,16 +84,18 @@ export function createBiliClient(deps = {}) {
   } = deps;
 
   /**
-   * GET with retry on transport/HTTP failures only. Business `code != 0`
-   * errors are handled by `requestJson` and are never retried.
+   * HTTP request with retry ONLY on transport/network errors and HTTP 5xx.
+   * All HTTP 4xx (including 412/429 risk control) and business errors are
+   * never retried.
    *
-   * `bootstrap` passes `requireOk: false` (captcha / 412 pages may still carry
-   * Set-Cookie), `attempts: 1` and a short timeout, then degrades locally.
-   *
-   * @param {{requireOk?: boolean, attempts?: number, timeout?: number}} [options]
+   * @param {string} url
+   * @param {Record<string, string>} headers
+   * @param {string} stage
+   * @param {{method?: string, requireOk?: boolean, attempts?: number, timeout?: number}} [options]
    */
   async function transport(url, headers, stage, options = {}) {
     const {
+      method = 'GET',
       requireOk = true,
       attempts = retries + 1,
       timeout = timeoutMs,
@@ -69,16 +106,23 @@ export function createBiliClient(deps = {}) {
       const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : null;
       try {
         const response = await fetchImpl(url, {
-          method: 'GET',
+          method,
           headers,
           signal: controller.signal,
         });
         if (requireOk && !response.ok) {
-          throw new BiliApiError(stage, response.status, `HTTP ${response.status}`);
+          throw new BiliApiError(stage, response.status, `HTTP ${response.status}`, {
+            riskControl: RISK_HTTP_STATUSES.has(response.status),
+            httpStatus: response.status,
+          });
         }
         return response;
       } catch (error) {
         lastError = error;
+        // Never retry HTTP 4xx (including 412/429) or non-HTTP BiliApiErrors.
+        if (error instanceof BiliApiError && (error.httpStatus === null || error.httpStatus < 500)) {
+          throw error;
+        }
         if (attempt < attempts - 1) await sleep(100 * 2 ** attempt);
       } finally {
         if (timer) clearTimeout(timer);
@@ -88,7 +132,7 @@ export function createBiliClient(deps = {}) {
     throw new BiliApiError(stage, 'network', `网络请求失败: ${String(lastError?.message ?? lastError)}`);
   }
 
-  /** @param {Response} response */
+  /** @param {Response} response @param {string} stage */
   async function readJson(response, stage) {
     let body;
     try {
@@ -100,44 +144,152 @@ export function createBiliClient(deps = {}) {
       throw new BiliApiError(stage, 'invalid-json', '响应不是对象');
     }
     if (body.code !== 0) {
-      throw new BiliApiError(stage, body.code, body.message || 'B站接口返回错误');
+      throw new BiliApiError(stage, body.code, body.message || 'B站接口返回错误', {
+        riskControl: RISK_BILI_CODES.has(body.code),
+        httpStatus: response.status ?? null,
+      });
     }
     return body;
   }
 
-  async function requestJson(url, headers, stage) {
-    const response = await transport(url, headers, stage);
+  async function requestJson(url, headers, stage, options = {}) {
+    const response = await transport(url, headers, stage, options);
     return readJson(response, stage);
   }
 
   /**
-   * Initialization request. Only headers matter — the response body is often a
-   * captcha page, but B站 still sets `buvid3` / `b_nut` there.
+   * Fetch a fresh `bili_ticket` via GenWebTicket.
+   * Throws risk-control `BiliApiError` upward; returns null on non-risk degradation.
+   * @param {string} cookie
+   * @returns {Promise<{ticket: string, expiresAt: number, setCookies: Record<string, string>}|null>}
+   */
+  async function requestWebTicket(cookie) {
+    const ts = Math.floor(now() / 1000);
+    const hexsign = await webTicketHexSign(ts);
+    const url = `${GEN_WEB_TICKET_URL}?key_id=${WEB_TICKET_KEY_ID}&hexsign=${hexsign}&context%5Bts%5D=${ts}&csrf=`;
+    const timeout = timeoutMs > 0 ? Math.min(timeoutMs, 6000) : 0;
+    try {
+      const response = await transport(
+        url,
+        buildXhrHeaders({ cookie }),
+        'web-ticket',
+        { method: 'POST', attempts: 1, timeout },
+      );
+      const setCookies = parseSetCookie(response?.headers);
+      const payload = await response.json().catch((error) => {
+        throw new BiliApiError('web-ticket', 'invalid-json', `响应不是合法 JSON: ${String(error)}`);
+      });
+      if (payload && typeof payload === 'object' && payload.code !== 0) {
+        throw new BiliApiError(
+          'web-ticket',
+          payload.code,
+          payload.message || `GenWebTicket code=${String(payload.code)}`,
+          { riskControl: RISK_BILI_CODES.has(payload.code), httpStatus: response.status ?? null },
+        );
+      }
+      const parsed = parseWebTicket(payload);
+      return { ticket: parsed.ticket, expiresAt: parsed.expiresAt, setCookies };
+    } catch (error) {
+      if (isRiskControlError(error)) throw error;
+      console.error(
+        '[fav-duration] web-ticket unavailable, continuing without ticket',
+        JSON.stringify({ message: String(error?.message ?? error) }),
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Full anonymous initialization matching `re-xxm`:
+   *  1. Best-effort `GET https://www.bilibili.com/` to harvest Set-Cookie
+   *     (412 here is expected on datacenter IPs and NEVER trips risk control).
+   *  2. `GET /x/frontend/finger/spi` for server-issued `buvid3`/`buvid4`
+   *     (risk-control 412/429/-352/-412 rethrows; other failures degrade locally).
+   *  3. `POST GenWebTicket` for `bili_ticket` + `bili_ticket_expires`
+   *     (risk-control 412/429/-352/-412 rethrows; other failures degrade).
+   *  4. Fill any missing device fingerprints locally.
    *
-   * @param {number|string|null} mid
+   * @param {number|string|null} [_mid]
    * @returns {Promise<string>} the anonymous Cookie header
    */
-  async function bootstrap(mid) {
-    const url = mid ? `${ORIGIN_SPACE}/${mid}` : `${ORIGIN_SPACE}/`;
+  async function bootstrap(_mid = null) {
     /** @type {Record<string, string>} */
-    let harvested = {};
-    // Best-effort, single short attempt. Datacenter/overseas egress IPs are
-    // frequently blocked by B站 here; the API calls below still work with
-    // locally generated anonymous fingerprints, so never fail the feature.
+    const harvested = {};
+    const homeTimeout = timeoutMs > 0 ? Math.min(timeoutMs, 5000) : 0;
+    const apiTimeout = timeoutMs > 0 ? Math.min(timeoutMs, 6000) : 0;
+
+    // 1. Home navigation (best-effort; 412 never trips circuit breaker)
     try {
-      const response = await transport(url, buildNavHeaders({ cookie: '' }), 'bootstrap', {
+      const homeRes = await transport(`${ORIGIN_WWW}/`, buildNavHeaders({ cookie: '' }), 'bootstrap', {
         requireOk: false,
         attempts: 1,
-        timeout: 6000,
+        timeout: homeTimeout,
       });
-      harvested = parseSetCookie(response?.headers);
+      Object.assign(harvested, parseSetCookie(homeRes?.headers));
+      if (homeRes && !homeRes.ok) {
+        console.error(
+          '[fav-duration] bootstrap home degraded',
+          JSON.stringify({ status: homeRes.status }),
+        );
+      }
     } catch (error) {
       console.error(
         '[fav-duration] bootstrap unavailable, using local fingerprints',
         JSON.stringify({ message: String(error?.message ?? error) }),
       );
     }
-    return buildCookie(harvested, { now: Math.floor(now() / 1000), rng });
+
+    // 2. finger/spi for server-issued buvid3 / buvid4
+    try {
+      const spiRes = await transport(
+        SPI_URL,
+        buildXhrHeaders({ cookie: serializeCookieMap(harvested) }),
+        'spi',
+        { attempts: 1, timeout: apiTimeout },
+      );
+      Object.assign(harvested, parseSetCookie(spiRes?.headers));
+      const spiBody = await readJson(spiRes, 'spi');
+      const data = spiBody.data;
+      if (data && typeof data === 'object') {
+        if (typeof data.b_3 === 'string' && data.b_3) harvested.buvid3 = data.b_3;
+        if (typeof data.b_4 === 'string' && data.b_4) harvested.buvid4 = data.b_4;
+      }
+    } catch (error) {
+      if (isRiskControlError(error)) throw error;
+      console.error(
+        '[fav-duration] finger/spi unavailable, using local fingerprints',
+        JSON.stringify({ message: String(error?.message ?? error) }),
+      );
+    }
+
+    // 3. GenWebTicket for bili_ticket
+    const ticket = await requestWebTicket(serializeCookieMap(harvested));
+    if (ticket) {
+      Object.assign(harvested, ticket.setCookies);
+      harvested.bili_ticket = ticket.ticket;
+      harvested.bili_ticket_expires = String(ticket.expiresAt);
+    }
+
+    const nowMs = now();
+    return buildCookie(harvested, { now: Math.floor(nowMs / 1000), nowMs, rng });
+  }
+
+  /**
+   * Refresh only `bili_ticket` on an existing anonymous cookie string.
+   * Throws risk-control `BiliApiError`; degrades to returning `cookie` on other errors.
+   * @param {string} cookie
+   * @returns {Promise<string>}
+   */
+  async function refreshWebTicket(cookie) {
+    const ticket = await requestWebTicket(cookie);
+    if (!ticket) return cookie;
+    const map = {
+      ...parseCookieMap(cookie),
+      ...ticket.setCookies,
+      bili_ticket: ticket.ticket,
+      bili_ticket_expires: String(ticket.expiresAt),
+    };
+    return serializeCookieMap(map);
   }
 
   /**
@@ -265,6 +417,7 @@ export function createBiliClient(deps = {}) {
 
   return {
     bootstrap,
+    refreshWebTicket,
     fetchFolders,
     fetchMediaPage,
     fetchAllMediaPages,
