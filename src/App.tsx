@@ -361,7 +361,7 @@ export default function App() {
         <span>数据来自 B 站公开接口 · 匿名只读</span>
         <span>
           本工具由{' '}
-          <a href="https://xxmfans.cn/home" target="_blank" rel="noopener noreferrer">
+          <a href="https://www.xxmfans.cn/home" target="_blank" rel="noopener noreferrer">
             咻咻满 reaction 数据站
           </a>{' '}
           免费提供
