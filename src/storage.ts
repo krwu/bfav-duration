@@ -3,7 +3,6 @@ import type { Folder } from './reducer';
 export const KEYS = {
   mid: 'favdur.mid',
   mediaId: 'favdur.mediaId',
-  allParts: 'favdur.allParts',
   riskBlockedUntil: 'favdur.riskBlockedUntil',
   foldersCache: 'favdur.foldersCache',
 } as const;
@@ -21,7 +20,6 @@ export interface KeyValueStore {
 export interface StoredValues {
   mid?: string;
   mediaId?: string;
-  allParts?: boolean;
   riskBlockedUntil?: number | null;
 }
 
@@ -64,8 +62,6 @@ export function loadValues(store: KeyValueStore | null = defaultStore()): Stored
     if (validId(mid)) values.mid = mid;
     const mediaId = store.getItem(KEYS.mediaId);
     if (validId(mediaId)) values.mediaId = mediaId;
-    const allParts = store.getItem(KEYS.allParts);
-    if (allParts === '1' || allParts === '0') values.allParts = allParts === '1';
   } catch {
     return {};
   }
@@ -80,7 +76,6 @@ export function saveValues(
   try {
     if (values.mid !== undefined) store.setItem(KEYS.mid, values.mid);
     if (values.mediaId !== undefined) store.setItem(KEYS.mediaId, values.mediaId);
-    if (values.allParts !== undefined) store.setItem(KEYS.allParts, values.allParts ? '1' : '0');
   } catch {
     // Private mode / quota exceeded: persistence is best-effort only.
   }

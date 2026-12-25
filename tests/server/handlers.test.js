@@ -606,7 +606,10 @@ describe('handleMediaPage', () => {
 describe('handlePartDuration', () => {
   const partClient = (overrides = {}) => ({
     bootstrap: vi.fn(async () => 'COOKIE'),
-    fetchFirstPartDuration: vi.fn(async () => 289),
+    fetchPartList: vi.fn(async () => [
+      { index: 1, title: 'P1 正片', duration: 289 },
+      { index: 2, title: 'P2 花絮', duration: 120 },
+    ]),
     ...overrides,
   });
   const withRun = { payload: activeRun(1) };
@@ -622,10 +625,10 @@ describe('handlePartDuration', () => {
     const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', { deps: { client } });
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toMatchObject({ error: { stage: 'run', code: 'missing-run' } });
-    expect(client.fetchFirstPartDuration).not.toHaveBeenCalled();
+    expect(client.fetchPartList).not.toHaveBeenCalled();
   });
 
-  it('returns the first-part duration without rewriting the ticket', async () => {
+  it('returns the full part list without rewriting the ticket', async () => {
     const client = partClient();
     const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
       deps: { client },
@@ -634,16 +637,39 @@ describe('handlePartDuration', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('set-cookie')).toBeNull();
     const body = await res.json();
-    expect(body).toMatchObject({ ok: true, bvid: 'BV1TG411W7yx', duration: 289 });
+    expect(body).toMatchObject({
+      ok: true,
+      bvid: 'BV1TG411W7yx',
+      parts: [
+        { index: 1, title: 'P1 正片', duration: 289 },
+        { index: 2, title: 'P2 花絮', duration: 120 },
+      ],
+    });
     expect(decodeSession(body.session)).toBe('COOKIE');
   });
 
-  it('maps a missing duration from the pagelist fixture shape to 502', async () => {
+  it('passes the pagelist fixture through the real client, keeping invalid durations as null', async () => {
     const broken = {
       ...pagelistSample,
       data: pagelistSample.data.map((item, index) => (index === 0 ? { ...item, duration: 0 } : item)),
     };
     const fetchImpl = vi.fn(async () => jsonHttp(broken));
+    const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
+    const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
+      deps: { client, ...localDeps },
+      ...withRun,
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.parts).toEqual([
+      { index: 1, title: 'P1 正片', duration: null },
+      { index: 2, title: 'P2 花絮', duration: 120 },
+      { index: 3, title: 'P3 彩蛋', duration: 60 },
+    ]);
+  });
+
+  it('maps an empty pagelist to 502', async () => {
+    const fetchImpl = vi.fn(async () => jsonHttp({ code: 0, message: '0', ttl: 1, data: [] }));
     const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0 });
     const res = await call(handlePartDuration, '/api/part-duration?bvid=BV1TG411W7yx', {
       deps: { client, ...localDeps },
@@ -671,7 +697,7 @@ describe('ticket -> media-page -> part-duration (cookie hand-off, as the browser
       bootstrap: vi.fn(async () => 'COOKIE'),
       fetchFolders: vi.fn(async () => ({ count: 0, folders: [] })),
       fetchMediaPage: vi.fn(async () => ({ info: {}, medias: [], hasMore: false })),
-      fetchFirstPartDuration: vi.fn(async () => 7),
+      fetchPartList: vi.fn(async () => [{ index: 1, title: 'P1', duration: 7 }]),
     };
     const deps = {
       now: () => NOW,
@@ -691,7 +717,7 @@ describe('ticket -> media-page -> part-duration (cookie hand-off, as the browser
     cookie = cookieFrom(page);
     const part = await handlePartDuration(request('/api/part-duration?bvid=BV1TG411W7yx', { cookie }), deps);
     expect(part.status).toBe(200);
-    expect(await part.json()).toMatchObject({ duration: 7 });
+    expect(await part.json()).toMatchObject({ parts: [{ index: 1, title: 'P1', duration: 7 }] });
   });
 });
 
@@ -761,11 +787,11 @@ describe('Cloud Function thin wrappers (offline via ctx.deps seam)', () => {
   it('/api/part-duration wrapper forwards the request', async () => {
     const client = {
       bootstrap: vi.fn(async () => 'COOKIE'),
-      fetchFirstPartDuration: vi.fn(async () => 12),
+      fetchPartList: vi.fn(async () => [{ index: 1, title: 'P1', duration: 12 }]),
     };
     const ctx = await wrap('/api/part-duration?bvid=BV1TG411W7yx', { payload: activeRun(1) });
     const res = await partDurationOnGet({ request: ctx.request, deps: { ...ctx.deps, client } });
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ ok: true, duration: 12 });
+    expect(await res.json()).toMatchObject({ ok: true, parts: [{ index: 1, title: 'P1', duration: 12 }] });
   });
 });

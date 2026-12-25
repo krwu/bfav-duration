@@ -361,46 +361,113 @@ describe('fetchMediaPage — contract-consistent parsing', () => {
   });
 });
 
-describe('fetchFirstPartDuration — P1 duration from pagelist', () => {
-  it('returns data[0].duration using the video-page referer', async () => {
+describe('fetchPartList — full part list from pagelist', () => {
+  it('returns every part with index / title / duration using the video-page referer', async () => {
     const { client, calls } = clientWith([jsonResponse(pagelistSample)]);
-    const seconds = await client.fetchFirstPartDuration('BV1TG411W7yx', COOKIE);
+    const parts = await client.fetchPartList('BV1TG411W7yx', COOKIE);
     const url = new URL(calls[0].url);
     expect(url.pathname).toBe('/x/player/pagelist');
     expect(url.searchParams.get('bvid')).toBe('BV1TG411W7yx');
     expect(url.searchParams.has('web_location')).toBe(false);
     expect(calls[0].init.headers.origin).toBe('https://www.bilibili.com');
     expect(calls[0].init.headers.referer).toBe('https://www.bilibili.com/video/BV1TG411W7yx/');
-    expect(seconds).toBe(289);
+    expect(parts).toEqual([
+      { index: 1, title: 'P1 正片', duration: 289 },
+      { index: 2, title: 'P2 花絮', duration: 120 },
+      { index: 3, title: 'P3 彩蛋', duration: 60 },
+    ]);
+  });
+
+  it('keeps parts whose duration is missing / zero / negative / non-numeric, with duration null', async () => {
+    const body = {
+      code: 0,
+      message: '0',
+      ttl: 1,
+      data: [
+        { cid: 1, page: 1, part: 'P1', duration: 289 },
+        { cid: 2, page: 2, part: 'P2', duration: 0 },
+        { cid: 3, page: 3, part: 'P3', duration: -1 },
+        { cid: 4, page: 4, part: 'P4', duration: '289' },
+        { cid: 5, page: 5, part: 'P5' },
+        { cid: 6, page: 6, part: 'P6', duration: Number.NaN },
+      ],
+    };
+    const { client } = clientWith([jsonResponse(body)]);
+    await expect(client.fetchPartList('BV1', COOKIE)).resolves.toEqual([
+      { index: 1, title: 'P1', duration: 289 },
+      { index: 2, title: 'P2', duration: null },
+      { index: 3, title: 'P3', duration: null },
+      { index: 4, title: 'P4', duration: null },
+      { index: 5, title: 'P5', duration: null },
+      { index: 6, title: 'P6', duration: null },
+    ]);
+  });
+
+  it('falls back to the position for a missing / illegal page index and to "P<index>" for a blank title', async () => {
+    const body = {
+      code: 0,
+      message: '0',
+      ttl: 1,
+      data: [
+        { cid: 1, part: '   ', duration: 10 },
+        { cid: 2, page: 0, part: '第二P', duration: 20 },
+        { cid: 3, page: '3', part: '第三P', duration: 30 },
+      ],
+    };
+    const { client } = clientWith([jsonResponse(body)]);
+    await expect(client.fetchPartList('BV1', COOKIE)).resolves.toEqual([
+      { index: 1, title: 'P1', duration: 10 },
+      { index: 2, title: '第二P', duration: 20 },
+      { index: 3, title: '第三P', duration: 30 },
+    ]);
+  });
+
+  it('sorts parts by index and floors fractional durations', async () => {
+    const body = {
+      code: 0,
+      message: '0',
+      ttl: 1,
+      data: [
+        { cid: 1, page: 3, part: 'C', duration: 30.9 },
+        { cid: 2, page: 1, part: 'A', duration: 10.2 },
+        { cid: 3, page: 2, part: 'B', duration: 20 },
+      ],
+    };
+    const { client } = clientWith([jsonResponse(body)]);
+    await expect(client.fetchPartList('BV1', COOKIE)).resolves.toEqual([
+      { index: 1, title: 'A', duration: 10 },
+      { index: 2, title: 'B', duration: 20 },
+      { index: 3, title: 'C', duration: 30 },
+    ]);
   });
 
   it('rejects an empty data array', async () => {
     const { client } = clientWith([jsonResponse({ code: 0, message: '0', ttl: 1, data: [] })]);
-    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+    await expect(client.fetchPartList('BV1', COOKIE)).rejects.toMatchObject({
       stage: 'pagelist',
       name: 'BiliApiError',
     });
   });
 
+  it('rejects a non-array data payload', async () => {
+    const { client } = clientWith([jsonResponse({ code: 0, message: '0', ttl: 1, data: null })]);
+    await expect(client.fetchPartList('BV1', COOKIE)).rejects.toMatchObject({
+      stage: 'pagelist',
+      code: 'invalid-pagelist',
+    });
+  });
+
   it('rejects a business error code', async () => {
     const { client } = clientWith([jsonResponse({ code: -404, message: '稿件不存在', ttl: 1, data: null })]);
-    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+    await expect(client.fetchPartList('BV1', COOKIE)).rejects.toMatchObject({
       stage: 'pagelist',
       code: -404,
     });
   });
 
-  it('rejects missing / zero / negative / non-numeric P1 durations', async () => {
-    for (const duration of [undefined, 0, -1, '289', Number.NaN]) {
-      const body = { code: 0, message: '0', ttl: 1, data: [{ cid: 1, page: 1, part: 'P1', duration }] };
-      const { client } = clientWith([jsonResponse(body)]);
-      await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toBeInstanceOf(BiliApiError);
-    }
-  });
-
   it('rejects after network retries', async () => {
     const { client, calls } = clientWith([new Error('timeout'), new Error('timeout')]);
-    await expect(client.fetchFirstPartDuration('BV1', COOKIE)).rejects.toMatchObject({
+    await expect(client.fetchPartList('BV1', COOKIE)).rejects.toMatchObject({
       stage: 'pagelist',
       code: 'network',
     });

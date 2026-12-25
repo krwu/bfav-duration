@@ -104,3 +104,9 @@ EdgeOne 与 ESA 运行时统一为 **Node.js 24.18.0**（`package.json` `engines
 - `server/risk-breaker.js` 实现 10 分钟全局风控熔断：业务接口或 `spi`/`web-ticket` 返回 HTTP 412/429 或业务码 `-352`/`-412` 时立即熔断并清空匿名会话缓存，返回 HTTP 503（`stage: 'risk-control'`，`上游限频，请10分钟后再尝试`）；首页 bootstrap 412 仅降级跳过不触发熔断。
 - 前端通过 `localStorage` 持久化 10 分钟风控锁定与 10 分钟 UID 收藏夹列表缓存；限频与会话状态不引入数据库，`RATE_LIMIT_SECRET` 为可选环境变量，缺省使用内置兜底密钥。
 - 时钟、随机数全部通过 `deps.now` / `deps.randomBytes` 注入；测试必须使用 `tests/server/helpers.js` 的确定性辅助，不得依赖真实时间。
+
+### 统计交互与 `/api/part-duration` 契约
+
+- 没有「统计多 P 时长」开关：前端先拉完收藏夹视频列表（`src/collect.ts` 的 `collectMediaList`），**仅当存在多 P 视频时**才逐个拉取分P列表（`collectPartGroups`）并展示分P选择层；用户点击「确认统计」后由纯函数 `src/part-selection.ts` 的 `summarizeSelection` 在本地聚合，确认后不再产生网络请求。
+- `GET /api/part-duration?bvid=<bvid>` 返回**完整分P列表**：`{ok:true, bvid, parts:[{index, title, duration}], session}`；`duration` 为 `null` 表示上游时长无效（前端标为「时长无效」，不可勾选）；pagelist 为空数组 / 非数组按 `invalid-pagelist` 返回 502。
+- 分P选择、默认全选、分组/单 P 勾选与汇总全部是纯函数（`src/part-selection.ts`），必须有离线单测。

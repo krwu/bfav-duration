@@ -67,7 +67,10 @@ export function normalizeError(status: number, body: unknown): string {
   if (stage === 'bootstrap') {
     return message ? `无法初始化 B 站会话：${message}` : '无法初始化 B 站会话，请稍后重试';
   }
-  if (code === -404) return '收藏夹不存在或为私密收藏夹';
+  if (code === -404) {
+    // A pagelist -404 means the video itself is gone, not the folder.
+    return stage === 'pagelist' ? message || '稿件不存在或已失效' : '收藏夹不存在或为私密收藏夹';
+  }
   if (stage === 'media' || stage === 'pagelist' || stage === 'folders') {
     return message || '获取数据失败，请稍后重试';
   }
@@ -238,21 +241,39 @@ export async function getMediaPage(
   };
 }
 
-export async function getPartDuration(
+export interface PartInfo {
+  index: number;
+  title: string;
+  duration: number | null;
+}
+
+export async function getPartList(
   params: { bvid: string; mid?: number | null; session?: string | null },
   fetchImpl: typeof fetch = fetch,
   opts: ApiClientOptions = {},
-): Promise<{ bvid: string; duration: number; session: string | null }> {
+): Promise<{ bvid: string; parts: PartInfo[]; session: string | null }> {
   const query = new URLSearchParams({ bvid: params.bvid });
   if (params.mid) query.set('mid', String(params.mid));
   const body = (await request(`/api/part-duration?${query.toString()}`, fetchImpl, params.session, opts)) as {
     bvid?: string;
-    duration: number;
+    parts?: unknown;
     session?: string | null;
   };
+  const parts = Array.isArray(body.parts)
+    ? (body.parts as Array<Record<string, unknown>>)
+        .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+        .map((part) => ({
+          index: Number(part.index),
+          title: typeof part.title === 'string' ? part.title : '',
+          duration:
+            typeof part.duration === 'number' && Number.isFinite(part.duration) && part.duration > 0
+              ? Math.floor(part.duration)
+              : null,
+        }))
+    : [];
   return {
     bvid: body.bvid ?? params.bvid,
-    duration: body.duration,
+    parts,
     session: typeof body.session === 'string' ? body.session : params.session ?? null,
   };
 }

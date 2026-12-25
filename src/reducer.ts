@@ -1,9 +1,20 @@
+import {
+  defaultSelection,
+  setAllSelection,
+  setGroupSelection,
+  setPartSelection,
+  type Media,
+  type PartGroup,
+  type PartSelection,
+} from './part-selection';
+import type { CollectProgress } from './collect';
+
 export type Step =
   | 'input'
   | 'loadingFolders'
   | 'selectFolder'
-  | 'config'
   | 'loading'
+  | 'selectParts'
   | 'result'
   | 'error';
 
@@ -27,6 +38,10 @@ export interface SummaryItem {
   source: 'list' | 'pagelist' | 'skipped';
   skipped: boolean;
   reason: string | null;
+  /** only for multi-part videos that contributed seconds */
+  selectedPartCount?: number;
+  /** the parts the user ticked, in part order */
+  parts?: { index: number; title: string; seconds: number }[];
 }
 
 export interface Summary {
@@ -47,15 +62,10 @@ export interface Summary {
 export interface StoredValues {
   mid?: string;
   mediaId?: string;
-  allParts?: boolean;
   riskBlockedUntil?: number | null;
 }
 
-export interface CollectProgress {
-  phase: 'pages' | 'parts';
-  loaded: number;
-  total?: number;
-}
+export type { CollectProgress };
 
 export interface State {
   step: Step;
@@ -66,9 +76,14 @@ export interface State {
   mediaId: number | null;
   folderTitle: string;
   folders: Folder[];
-  allParts: boolean;
   session: string | null;
   progress: CollectProgress | null;
+  /** videos fetched from the folder list */
+  medias: Media[];
+  /** one group per multi-part video; empty when the folder has none */
+  partGroups: PartGroup[];
+  selection: PartSelection;
+  truncated: boolean;
   summary: Summary | null;
   error: string | null;
   riskBlockedUntil: number | null;
@@ -83,13 +98,17 @@ export type Action =
   | { type: 'FOLDERS_FAIL'; message: string }
   | { type: 'SELECT_FOLDER'; folder: Folder }
   | { type: 'SUBMIT_FAVID'; mediaId: number; mid?: number | null }
-  | { type: 'TOGGLE_ALL_PARTS' }
   | { type: 'START' }
   | { type: 'PROGRESS'; progress: CollectProgress }
+  | { type: 'MEDIA_LIST_OK'; medias: Media[]; folderTitle: string; truncated: boolean; session?: string | null }
+  | { type: 'PARTS_READY'; groups: PartGroup[]; session?: string | null }
+  | { type: 'TOGGLE_PART'; key: string; checked: boolean }
+  | { type: 'SET_GROUP_SELECTION'; groupKey: string; checked: boolean }
+  | { type: 'SET_ALL_SELECTION'; checked: boolean }
   | { type: 'SUMMARY_OK'; summary: Summary }
   | { type: 'SUMMARY_FAIL'; message: string }
   | { type: 'SET_RISK_BLOCKED'; until: number | null }
-  | { type: 'BACK_TO_CONFIG' }
+  | { type: 'BACK_TO_SELECTION' }
   | { type: 'BACK_TO_INPUT' }
   | { type: 'RESET' };
 
@@ -103,14 +122,28 @@ export function createInitialState(stored: StoredValues = {}): State {
     mediaId: null,
     folderTitle: '',
     folders: [],
-    allParts: stored.allParts ?? false,
     session: null,
     progress: null,
+    medias: [],
+    partGroups: [],
+    selection: {},
+    truncated: false,
     summary: null,
     error: null,
     riskBlockedUntil: stored.riskBlockedUntil ?? null,
   };
 }
+
+/** Everything that belongs to one statistic run; cleared whenever a run starts. */
+const clearedRun = {
+  progress: null,
+  medias: [] as Media[],
+  partGroups: [] as PartGroup[],
+  selection: {} as PartSelection,
+  truncated: false,
+  summary: null,
+  error: null,
+};
 
 /** Pure state machine — no async, no DOM, fully unit-testable offline. */
 export function reducer(state: State, action: Action): State {
@@ -141,45 +174,74 @@ export function reducer(state: State, action: Action): State {
     case 'SELECT_FOLDER':
       return {
         ...state,
-        step: 'config',
+        ...clearedRun,
+        step: 'loading',
         mediaId: action.folder.mediaId,
         folderTitle: action.folder.title,
       };
     case 'SUBMIT_FAVID':
       return {
         ...state,
-        step: 'config',
+        ...clearedRun,
+        step: 'loading',
         mediaId: action.mediaId,
         mid: action.mid ?? null,
         midInput: action.mid == null ? state.midInput : String(action.mid),
         favIdInput: String(action.mediaId),
         folderTitle: '',
       };
-    case 'TOGGLE_ALL_PARTS':
-      return { ...state, allParts: !state.allParts };
     case 'START':
-      return { ...state, step: 'loading', error: null, progress: { phase: 'pages', loaded: 0 } };
+      return {
+        ...state,
+        ...clearedRun,
+        step: 'loading',
+        progress: { phase: 'pages', loaded: 0 },
+      };
     case 'PROGRESS':
       return { ...state, progress: action.progress };
+    case 'MEDIA_LIST_OK':
+      return {
+        ...state,
+        medias: action.medias,
+        folderTitle: action.folderTitle || state.folderTitle,
+        truncated: action.truncated,
+        session: action.session ?? state.session,
+      };
+    case 'PARTS_READY':
+      return {
+        ...state,
+        step: 'selectParts',
+        partGroups: action.groups,
+        selection: defaultSelection(action.groups),
+        session: action.session ?? state.session,
+      };
+    case 'TOGGLE_PART':
+      return { ...state, selection: setPartSelection(state.selection, action.key, action.checked) };
+    case 'SET_GROUP_SELECTION': {
+      const group = state.partGroups.find((item) => item.key === action.groupKey);
+      if (!group) return state;
+      return { ...state, selection: setGroupSelection(state.selection, group, action.checked) };
+    }
+    case 'SET_ALL_SELECTION':
+      return { ...state, selection: setAllSelection(state.selection, state.partGroups, action.checked) };
     case 'SUMMARY_OK':
       return { ...state, step: 'result', summary: action.summary, progress: null };
     case 'SUMMARY_FAIL':
       return { ...state, step: 'error', error: action.message, progress: null };
     case 'SET_RISK_BLOCKED':
       return { ...state, riskBlockedUntil: action.until };
-    case 'BACK_TO_CONFIG':
-      return { ...state, step: 'config', error: null, progress: null };
+    case 'BACK_TO_SELECTION':
+      if (state.partGroups.length === 0) return state;
+      return { ...state, step: 'selectParts', summary: null, error: null, progress: null };
     case 'BACK_TO_INPUT':
       return {
         ...state,
+        ...clearedRun,
         step: 'input',
         mediaId: null,
         folderTitle: '',
         folders: [],
         session: null,
-        summary: null,
-        progress: null,
-        error: null,
       };
     case 'RESET':
       return createInitialState();

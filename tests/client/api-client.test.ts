@@ -3,7 +3,7 @@ import {
   acquireTicket,
   getFolders,
   getMediaPage,
-  getPartDuration,
+  getPartList,
   isRiskControlError,
   normalizeError,
   RISK_LIMIT_MESSAGE,
@@ -47,10 +47,17 @@ describe('normalizeError', () => {
     }
   });
 
-  it('maps -404 to a private/missing folder message', () => {
+  it('maps a folder -404 to a private/missing folder message, but keeps the pagelist detail', () => {
     expect(normalizeError(502, { error: { stage: 'folders', code: -404, message: '啥都木有' } })).toContain(
       '私密',
     );
+    expect(normalizeError(502, { error: { stage: 'media', code: -404, message: '啥都木有' } })).toContain(
+      '私密',
+    );
+    expect(normalizeError(502, { error: { stage: 'pagelist', code: -404, message: '稿件不存在' } })).toBe(
+      '稿件不存在',
+    );
+    expect(normalizeError(502, { error: { stage: 'pagelist', code: -404 } })).toBe('稿件不存在或已失效');
   });
 
   it('maps a bootstrap stage to a session message and keeps the upstream detail', () => {
@@ -139,7 +146,7 @@ describe('getFolders', () => {
   });
 });
 
-describe('getMediaPage / getPartDuration', () => {
+describe('getMediaPage / getPartList', () => {
   it('sends the session header and returns medias', async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse({
@@ -163,14 +170,67 @@ describe('getMediaPage / getPartDuration', () => {
     expect(result.hasMore).toBe(false);
   });
 
-  it('requests a single pagelist duration', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, bvid: 'BV1TG411W7yx', duration: 289 }));
-    const result = await getPartDuration(
+  it('requests the part list of one video', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({
+        ok: true,
+        bvid: 'BV1TG411W7yx',
+        parts: [
+          { index: 1, title: 'P1 正片', duration: 289 },
+          { index: 2, title: 'P2 花絮', duration: 120 },
+        ],
+      }),
+    );
+    const result = await getPartList(
       { bvid: 'BV1TG411W7yx' },
       fetchImpl as unknown as typeof fetch,
     );
     expect(fetchImpl).toHaveBeenCalledWith('/api/part-duration?bvid=BV1TG411W7yx', { headers: {}, credentials: 'same-origin' });
-    expect(result.duration).toBe(289);
+    expect(result.parts).toEqual([
+      { index: 1, title: 'P1 正片', duration: 289 },
+      { index: 2, title: 'P2 花絮', duration: 120 },
+    ]);
+    expect(result.session).toBeNull();
+  });
+
+  it('normalizes malformed parts and tolerates a missing parts array', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({
+        ok: true,
+        bvid: 'BV1TG411W7yx',
+        parts: [
+          { index: 1, title: 'P1', duration: 289.7 },
+          { index: 2, title: 42, duration: 0 },
+          { index: 3, duration: '60' },
+          null,
+        ],
+      }),
+    );
+    await expect(getPartList({ bvid: 'BV1TG411W7yx' }, fetchImpl as unknown as typeof fetch)).resolves.toMatchObject({
+      parts: [
+        { index: 1, title: 'P1', duration: 289 },
+        { index: 2, title: '', duration: null },
+        { index: 3, title: '', duration: null },
+      ],
+    });
+
+    const empty = vi.fn(async () => jsonResponse({ ok: true, bvid: 'BV1TG411W7yx' }));
+    await expect(getPartList({ bvid: 'BV1TG411W7yx' }, empty as unknown as typeof fetch)).resolves.toMatchObject({
+      parts: [],
+    });
+  });
+
+  it('forwards the session header and mid when fetching parts', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ ok: true, bvid: 'BV1', parts: [], session: 'next' }));
+    const result = await getPartList(
+      { bvid: 'BV1TG411W7yx', mid: 100000001, session: 'tok' },
+      fetchImpl as unknown as typeof fetch,
+    );
+    expect(fetchImpl).toHaveBeenCalledWith('/api/part-duration?bvid=BV1TG411W7yx&mid=100000001', {
+      headers: { [SESSION_HEADER]: 'tok' },
+      credentials: 'same-origin',
+    });
+    expect(result.session).toBe('next');
   });
 });
 
