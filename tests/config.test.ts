@@ -30,6 +30,15 @@ describe('Phase 0 — scaffolding contract', () => {
     expect(read('vite.config.ts')).toContain('EDGEONE_PREVIEW_ASSET_PREFIX');
   });
 
+  it('vite.config.ts serves /api/* from the real handlers in dev and preview', () => {
+    const source = read('vite.config.ts');
+    expect(source).toContain('apiDevPlugin');
+    // The dev middleware must be installed for both `vite` and `vite preview`,
+    // otherwise the SPA fallback answers /api/* with index.html.
+    expect(read('dev/vite-api-plugin.ts')).toContain('configureServer');
+    expect(read('dev/vite-api-plugin.ts')).toContain('configurePreviewServer');
+  });
+
   it('.gitignore excludes build output and deployment credentials', () => {
     const ignore = read('.gitignore');
     for (const entry of ['node_modules/', 'dist/', '.edgeone/', 'coverage/', '.env']) {

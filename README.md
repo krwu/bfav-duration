@@ -113,6 +113,11 @@ npm run build         # 构建到 dist/
 npm run dev           # 启动 Vite 开发服务器
 ```
 
+`npm run dev`（以及 `npm run preview`）会在 Vite 之前挂载本地 API 中间件（[`dev/api-middleware.ts`](./dev/api-middleware.ts)），
+直接用 [`server/handlers.js`](./server/handlers.js) 处理 `/api/speed`、`/api/ticket`、`/api/folders`、`/api/media-page`、
+`/api/part-duration`；未知的 `/api/*` 返回 JSON 404，**不会**被 SPA fallback 兜底成 `index.html`。
+本地限频、风控熔断与匿名会话缓存都保存在开发服务器进程内存中，重启即清空。
+
 ## License
 
 [MIT](./LICENSE) © 2026 krwu
