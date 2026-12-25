@@ -2,6 +2,7 @@
 
 > 状态：**方案定稿，进入实施**
 > **Phase 12 更新**：一次性 `/api/summary`（含 `server/summary-service.js`、`cloud-functions/api/summary.js`、前端 `getSummary`）已**移除**；新增 `GET /api/ticket` 访问凭据与按统计次数限频（`server/ticket.js`、`server/rate-limit.js`）；新增 Cloudflare Workers 适配（`wrangler.jsonc`、`cloudflare/index.js`）。下文 §1–§11 为历史实施记录，凡提到 `/api/summary` / `computeSummary` 处均以本条与 §13 为准。
+> **Phase 13 更新**：「统计多 P 时长」开关已**移除**；改为先拉取收藏夹视频列表，**存在多 P 视频时**才展示分P选择层，用户确认后再做最终统计；`/api/part-duration` 返回完整分P列表。详见 §14，凡提到 `allParts` / `config` 步骤处均以 §14 为准。
 > 目标平台：Tencent EdgeOne Makers 与阿里云 ESA 函数和 Pages（全栈、移动布局优先 SPA，Node.js 24.18.0）
 > 接口契约：见本文 §2；接口样本（已脱敏为 fake 值）见 `tests/fixtures/`
 > 平台约束参考：EdgeOne Makers 官方文档与技能包；阿里云 ESA 函数和 Pages 文档
@@ -14,7 +15,7 @@
 
 1. 初始状态用户提供 `mid`（用户 id）或 `收藏夹 id`；若提供过 `mid`，持久化到 localStorage 并自动填充。
 2. `mid` 模式：拉取该用户的公开收藏夹列表供选择；`收藏夹 id` 模式：直接进入统计。
-3. 可选「是否统计多 P 时长」；默认关闭，此时多 P 视频只统计第 1P 时长（收藏夹视频列表 → 单视频 pagelist 取 P1）。
+3. 拉取收藏夹视频列表后，**若存在多 P 视频**则展示分P选择层（默认全选），用户确认后再做最终统计；没有多 P 视频时直接出结果（见 §14）。
 4. 统计完成显示「视频数量」与「时长（`小时:分:秒`）」。
 5. 服务端匿名调用 B 站，但提供完整 Ubuntu Chrome 浏览器指纹与设备指纹；Cookies 使用首次请求 B 站设置的值。
 
@@ -158,7 +159,7 @@ fav-duration/
 | 0 | 初始化取 Cookie | `GET https://space.bilibili.com/<mid>`（仅有收藏夹 id 时用 `https://space.bilibili.com/`）。**只读 header，不解析 body**——docs 样本返回验证码页，但 `Set-Cookie` 已设置。**容忍非 2xx（412/验证码/403），单次短超时(6s)；彻底失败时降级为本地生成指纹，不阻断流程**（见 §12） |
 | 1 | 收藏夹列表 | `GET https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=<mid>&web_location=333.1387&x-bili-locale-json=…&x-bili-device-req-json=…` |
 | 2 | 收藏夹视频列表 | `GET https://api.bilibili.com/x/v3/fav/resource/list?media_id=<id>&pn=<n>&ps=36&keyword=&order=mtime&type=0&tid=0&platform=web&web_location=333.1387&x-bili-locale-json=…&x-bili-device-req-json=…` |
-| 3 | 第 1P 时长 | `GET https://api.bilibili.com/x/player/pagelist?bvid=<bvid>`（仅 `allParts=false && page>1` 时调用） |
+| 3 | 分P列表 | `GET https://api.bilibili.com/x/player/pagelist?bvid=<bvid>`（仅当收藏夹中存在 `page>1` 的视频时逐个调用） |
 
 `x-bili-locale-json` 与 `x-bili-device-req-json` 按 docs 原样 URL 编码，单测断言**解码后 JSON 深相等**：
 
@@ -173,12 +174,12 @@ fav-duration/
 |---|---|
 | 接口一 | `data.count`、`data.list[].{id, fid, mid, title, media_count}` → `folders: [{mediaId: id, fid, title, mediaCount}]`。注意 **`id` 才是 `media_id`**，`fid` 只用于 Referer |
 | 接口二 | `data.info.{id, fid, mid, title, media_count}`、`data.medias[]`、`data.has_more`；每条 `{id(aid), bvid, title, cover, page, duration, upper, attr, ugc.first_cid, fav_time}` |
-| 接口三 | `data[0].duration` = 第 1P 秒数；`data.length` 作分 P 数校验 |
+| 接口三 | `data[]` 的每一项 → `{index: page, title: part, duration}`；`duration` 非正数 / 非数字时置 `null`（前端标为「时长无效」，不可勾选）；`data` 为空数组或非数组 → `invalid-pagelist` |
 
 **兼容与口径**：
 
 - 正文写 `pages`、样本是 `page` → 读取 `media.page ?? media.pages ?? 1`，fixtures 断言真实字段名为 `page`
-- `medias[].duration` 对多 P 是**各 P 之和**；单 P 即该视频时长 → `allParts=true` 直接累加，`allParts=false && page>1` 用 pagelist 的 P1 覆盖
+- `medias[].duration` 对多 P 是**各 P 之和**；单 P 即该视频时长 → 单 P 直接用列表 `duration`，多 P 用 pagelist 中**用户勾选分P之和**（见 §14）
 - `duration <= 0` / 缺失 / pagelist 失败 → 标记 `skipped`（不硬失败）
 
 **错误码处理**：`code != 0`（`-352`/`-412` 风控、`-404`/`62002` 失效、私密夹/不存在）→ 结构化上游错误；HTTP 412 / 非 2xx → 上游错误；fetch 抛错/超时 → 重试 2 次指数退避后仍失败 → 上游错误。
@@ -271,25 +272,26 @@ docs 的 `resource/list` 样本：29 条、`media_count=29`、全部 `page:1`、
 
 ```
 idle ─(选择输入模式: mid | favId)─► input
-input ─(SUBMIT_MID)─► loadingFolders ─► selectFolder ─► config
-input ─(SUBMIT_FAVID)──────────────────────────────────► config
-config ─(TOGGLE_ALL_PARTS)─► config
-config ─(START)─► loading ─► result | error
-result/error ─(RESET / CHANGE_FOLDER)─► idle
+input ─(SUBMIT_MID)─► loadingFolders ─► selectFolder ─(SELECT_FOLDER)─► loading
+input ─(SUBMIT_FAVID)─────────────────────────────────────────────────► loading
+loading ─(MEDIA_LIST_OK)─► 无多P: result ｜ 有多P: loading(分P) ─(PARTS_READY)─► selectParts
+selectParts ─(TOGGLE_PART / SET_GROUP_SELECTION / SET_ALL_SELECTION)─► selectParts
+selectParts ─(确认统计 → SUMMARY_OK)─► result ─(BACK_TO_SELECTION)─► selectParts
+loading ─(SUMMARY_FAIL)─► error ─(重试 / 重新输入)
 ```
 
 - **Step 1**：分段控件「按 mid」/「按收藏夹 id」+ 输入框；`mid` 从 localStorage 自动填充。两种输入都支持粘贴**纯数字 id** 或 **B 站链接**（`src/input.ts` 的 `resolveSubmission` 统一解析并归一化）：
   - mid：`space.bilibili.com/<mid>` 个人空间链接，取路径首段为 mid。
   - favId：`.../favlist?fid=<id>` 取 `fid` 为 mediaId 并透传路径里的 mid；`.../medialist/detail/ml<id>` 取 `ml` 后数字为 mediaId。各模式只认自己的链接类型，粘错类型给针对性提示。
   - 提交后输入框归一化为纯数字，localStorage 只存数字；服务端 API 契约不变。
-  `mid` 模式先调 `/api/folders?mid=` 列出公开收藏夹（卡片：标题 + `media_count`）；`favId` 模式直接进 Step 2。
-- **Step 2**：开关「统计多 P 时长」（**默认关闭**）+「开始统计」。
-- **Loading**：进度文案 + 禁用按钮。
-- **Result**：收藏夹标题 → 两张大卡片「视频数量」「总时长 `H:M:S`」→ 明细列表（标题 / bvid / 分 P 数 / 采用时长 / 标签 `1P`·`全P`·`跳过`）→ 跳过数与告警 → 「重新统计」「更换收藏夹」。
+  `mid` 模式先调 `/api/folders?mid=` 列出公开收藏夹（卡片：标题 + `media_count`）；`favId` 模式直接开始拉取视频列表。
+- **Step 2（仅存在多 P 视频时）**：分P选择层——每个多 P 视频一组（组级复选框 + 逐 P 复选框）、「全选 / 全不选」、实时汇总「已选 x / y 个分P，合计 H:M:S」，默认全选；点击「确认统计」后才做最终统计。
+- **Loading**：进度文案（读取列表 / 查询分P）+ 禁用按钮。
+- **Result**：收藏夹标题 → 两张大卡片「视频数量」「总时长 `H:M:S`」→ 明细列表（标题 / bvid / 分 P 数 / 采用时长 / 标签 `全片时长`·`已选分P`·`已跳过`）→ 跳过数与告警 → 「重新选择分P」（仅多 P 收藏夹）「重新统计」「更换收藏夹」。
 - **Error**：友好文案（风控、私密夹、网络）+ 重试。
 - **CSS**：`viewport` meta、`max-width:480px` 居中容器、≥44px 点击区、底部 sticky 操作条、`safe-area-inset`、系统字体。
-- **localStorage**（`src/storage.ts`，可注入 store + try/catch）：`favdur.mid`、`favdur.mediaId`、`favdur.allParts`；读取时校验类型。
-- **`src/api.ts`**：`getFolders(mid)` / `getSummary({mediaId, allParts, mid?})`，统一把 `502`/网络错误归一成可展示消息。
+- **localStorage**（`src/storage.ts`，可注入 store + try/catch）：`favdur.mid`、`favdur.mediaId`（+ 风控锁定与收藏夹列表缓存）；读取时校验类型。
+- **`src/api.ts`**：`getFolders(mid)` / `getMediaPage(...)` / `getPartList(...)`，统一把 `502`/网络错误归一成可展示消息。
 - `index.html` **最后写**，Vite 的 `base` 负责预览前缀。
 
 ---
@@ -516,3 +518,40 @@ Makers request path: https://fav-duration-vaal97es.edgeone.cool/api/summary?medi
 - 单次统计的多 P 查询上限 500 次；`maxMedias` 为 2000 时极端情况下超出部分的多 P 视频会被标记为「跳过」。
 - 限频是尽力而为：清除 Cookie 可重新领取凭据，但同 IP 的领取与统计次数仍有上限；同一 NAT 下的多人共用 IP 额度。
 - `server/bili-client.js` 的 `fetchAllMediaPages` 已无生产调用方，仅保留其单元测试。
+
+---
+
+## 14. Phase 13：去掉「统计多 P 时长」开关，改为分P选择后统计
+
+参考 `../scripts/bilibili-medialist-duration.user.js` 的交互：先拉取收藏夹视频列表，**只有存在多 P 视频时**才展示分P选择层，用户勾选确认后再做最终统计。
+
+### 14.1 变更
+
+| 项 | 内容 |
+|---|---|
+| 移除开关 | 删除 `config` 步骤、「统计多 P 时长」复选框、`TOGGLE_ALL_PARTS`、`state.allParts` 与 `favdur.allParts` 持久化；选择收藏夹 / 提交收藏夹 id 后**直接**开始拉取视频列表 |
+| 动态分P选择 | 列表拉完后用 `multiPartMedias(medias)` 判断：没有多 P 视频 → 直接出结果（0 次 pagelist）；有多 P 视频 → 逐个拉取分P列表后进入 `selectParts` 步骤 |
+| 选择层 | 每个多 P 视频一组：组级复选框（含半选态）、逐 P 复选框、「全选 / 全不选」、实时汇总「已选 x / y 个分P，合计 H:M:S」；时长无效的分P不可勾选；分P获取失败的视频标注原因且不计入统计 |
+| 最终统计 | 用户点击「确认统计」后由纯函数 `summarizeSelection()` 在浏览器本地聚合：单 P 用列表 `duration`，多 P 用**已勾选分P之和**；未勾选任何分P → `skipped`（`reason: 'no-part-selected'`） |
+| 默认值 | 所有时长有效的分P**默认全选**（与用户脚本一致） |
+| 接口契约 | `GET /api/part-duration?bvid=` 由「只返回第 1P 时长」改为返回**完整分P列表** `{ok:true, bvid, parts:[{index,title,duration}], session}`；`duration` 为 `null` 表示上游时长无效；pagelist 为空数组 / 非数组仍按 `invalid-pagelist` 报 502 |
+| 客户端模块 | `src/collect-summary.ts` → `src/collect.ts`：`collectSummary()` 拆成 `collectMediaList()`（分页）与 `collectPartGroups()`（分P，串行 + 抖动 + 长停顿）；新增纯函数模块 `src/part-selection.ts` |
+| 结果页 | 多 P 视频展示「已选 n/N P」与所选分P明细；新增「重新选择分P」入口 |
+
+### 14.2 状态机
+
+```
+input ─(SUBMIT_MID)─► loadingFolders ─► selectFolder ─(SELECT_FOLDER)─► loading
+input ─(SUBMIT_FAVID)─────────────────────────────────────────────────► loading
+loading ─(MEDIA_LIST_OK + 无多P)─► result
+loading ─(MEDIA_LIST_OK + 有多P)─► loading(parts) ─(PARTS_READY)─► selectParts
+selectParts ─(TOGGLE_PART / SET_GROUP_SELECTION / SET_ALL_SELECTION)─► selectParts
+selectParts ─(确认统计 → SUMMARY_OK)─► result ─(BACK_TO_SELECTION)─► selectParts
+loading ─(SUMMARY_FAIL)─► error ─(重试 / 重新输入)
+```
+
+### 14.3 已知取舍
+
+- 分P阶段串行（`concurrency: 1`）并沿用抖动与长停顿，优先避免风控；单次统计的多 P 查询上限仍为 500 次。
+- 分P列表在展示选择层之前就已全部拉取，因此「确认统计」不再产生任何网络请求，也不会额外消耗统计次数。
+- 旧的 `favdur.allParts` localStorage 键不再读写，遗留值被忽略。
