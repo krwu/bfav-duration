@@ -94,14 +94,14 @@ EdgeOne 与 ESA 运行时统一为 **Node.js 24.18.0**（`package.json` `engines
 
 - 配置：根目录 `wrangler.jsonc`，`main` 为 `./cloudflare/index.js`，`assets.directory` 为 `./dist`，`assets.binding` 为 `ASSETS`，`not_found_handling` 为 `single-page-application`，`run_worker_first` 为 `["/api/*"]`。
 - 入口导出 `fetch(request, env, ctx)`（注意参数顺序与 ESA 不同）；只路由 `/api/speed`、`/api/ticket`、`/api/folders`、`/api/media-page`、`/api/part-duration`，未知 `/api/*` 返回 JSON 404 且**绝不**回退到静态资源，其余请求交给 `env.ASSETS.fetch(request)`。
-- 策略：启用完整上游 bootstrap 与实例会话缓存、`retries: 1`（对所有 4xx 与风控码绝对 0 重试）、`timeoutMs: 15000`；全局 10 分钟风控熔断直接使用原生 Cache API（`caches.default`）。不需要 `nodejs_compat`，`shared/` 与 `server/` 禁止引入 `node:*` 或模块顶层 I/O（有配置测试守护）。
+- 策略：启用完整上游 bootstrap 与实例会话缓存、`retries: 1`（对所有 4xx 与风控码绝对 0 重试）、`timeoutMs: 15000`；全局 10 分钟风控熔断仅保存在实例内存（与 EdgeOne / ESA 无 KV 时一致，不使用 `caches.default` 广播，避免单个数据中心被一次上游风控锁住全部用户）。不需要 `nodejs_compat`，`shared/` 与 `server/` 禁止引入 `node:*` 或模块顶层 I/O（有配置测试守护）。
 - 项目保持纯 npm：**不得**把 `wrangler`、`edgeone`、`esa-cli` 等平台专用包写进 `dependencies` / `devDependencies`，一律 `npx` 使用。
 - `.wrangler/` 已被 `.gitignore` 排除。
 
 ### 访问凭据、风控熔断与限频（三端共用）
 
 - `server/ticket.js` 签发 / 校验 `fav_ticket`（HMAC-SHA256，`HttpOnly; SameSite=Lax; Path=/api`，会话 Cookie，有效期 60 分钟）；`server/rate-limit.js` 实现按「统计次数」的限频（10 分钟 5 次，进行中的单轮统计 `activeRunTtlMs` 为 20 分钟，翻页与多 P 查询不额外计数）。
-- `server/risk-breaker.js` 实现 10 分钟全局风控熔断：业务接口或 `spi`/`web-ticket` 返回 HTTP 412/429 或业务码 `-352`/`-412` 时立即熔断并清空匿名会话缓存，返回 HTTP 503（`stage: 'risk-control'`，`上游限频，请10分钟后再尝试`）；首页 bootstrap 412 仅降级跳过不触发熔断。
+- `server/risk-breaker.js` 实现 10 分钟全局风控熔断：业务接口返回 HTTP 412/429 或业务码 `-352`/`-412` 时立即熔断并清空匿名会话缓存，返回 HTTP 503（`stage: 'risk-control'`，`上游限频，请10分钟后再尝试`）；bootstrap 阶段（首页、`finger/spi`、`GenWebTicket`）的风控只降级跳过（本地指纹 / 无 `bili_ticket`），不触发熔断。
 - 前端通过 `localStorage` 持久化 10 分钟风控锁定与 10 分钟 UID 收藏夹列表缓存；限频与会话状态不引入数据库，`RATE_LIMIT_SECRET` 为可选环境变量，缺省使用内置兜底密钥。
 - 时钟、随机数全部通过 `deps.now` / `deps.randomBytes` 注入；测试必须使用 `tests/server/helpers.js` 的确定性辅助，不得依赖真实时间。
 

@@ -122,7 +122,9 @@ describe('Git-based one-click deploy configuration', () => {
     expect(source).not.toContain('/api/summary');
     expect(source).toContain('env.ASSETS.fetch');
     expect(source).not.toContain('localSessionOnly: true');
-    expect(source).toContain('createCacheApiBreakerStore');
+    expect(source).toContain('defaultRiskBreaker');
+    expect(source).not.toContain('createCacheApiBreakerStore');
+    expect(source).not.toContain('caches.default');
   });
 
   it('wrangler.jsonc serves dist as an SPA and runs the Worker first for /api/*', () => {

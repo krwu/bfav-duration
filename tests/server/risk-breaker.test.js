@@ -3,10 +3,8 @@ import {
   RISK_COOLDOWN_MS,
   RISK_MESSAGE,
   RISK_KV_KEY,
-  RISK_CACHE_URL,
   createMemoryBreakerStore,
   createKvBreakerStore,
-  createCacheApiBreakerStore,
   createRiskBreaker,
   resolveKvBinding,
 } from '../../server/risk-breaker.js';
@@ -88,32 +86,6 @@ describe('risk-breaker stores & createRiskBreaker', () => {
     expect(await coldBroken.check(NOW)).toEqual({ blocked: false, until: 0, retryAfterSec: 0 });
     await expect(coldBroken.trip(NOW)).resolves.toMatchObject({ blocked: true });
     expect(await coldBroken.check(NOW + 1000)).toMatchObject({ blocked: true });
-  });
-
-  it('persists cooldown in Cloudflare Cache API (caches.default)', async () => {
-    const stored = new Map();
-    const cache = {
-      match: vi.fn(async (url) => {
-        const res = stored.get(url);
-        return res ? res.clone() : undefined;
-      }),
-      put: vi.fn(async (url, res) => {
-        stored.set(url, res);
-      }),
-    };
-
-    const warm = createRiskBreaker({ store: createCacheApiBreakerStore(cache) });
-    await warm.trip(NOW);
-    expect(cache.put).toHaveBeenCalledWith(RISK_CACHE_URL, expect.any(Response));
-    const putRes = cache.put.mock.calls[0][1];
-    expect(putRes.headers.get('cache-control')).toBe('public, max-age=600');
-
-    const cold = createRiskBreaker({ store: createCacheApiBreakerStore(cache) });
-    expect(await cold.check(NOW + 300_000)).toEqual({
-      blocked: true,
-      until: NOW + RISK_COOLDOWN_MS,
-      retryAfterSec: 300,
-    });
   });
 
   it('resolveKvBinding detects BFAV_RISK_KV object or ESA EdgeKV namespace', () => {

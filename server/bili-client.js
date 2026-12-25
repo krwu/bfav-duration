@@ -159,7 +159,8 @@ export function createBiliClient(deps = {}) {
 
   /**
    * Fetch a fresh `bili_ticket` via GenWebTicket.
-   * Throws risk-control `BiliApiError` upward; returns null on non-risk degradation.
+   * Degrades to null on any failure (including risk control) so bootstrap-stage
+   * blocks on datacenter egress IPs never trip the global circuit breaker.
    * @param {string} cookie
    * @returns {Promise<{ticket: string, expiresAt: number, setCookies: Record<string, string>}|null>}
    */
@@ -190,10 +191,12 @@ export function createBiliClient(deps = {}) {
       const parsed = parseWebTicket(payload);
       return { ticket: parsed.ticket, expiresAt: parsed.expiresAt, setCookies };
     } catch (error) {
-      if (isRiskControlError(error)) throw error;
       console.error(
         '[fav-duration] web-ticket unavailable, continuing without ticket',
-        JSON.stringify({ message: String(error?.message ?? error) }),
+        JSON.stringify({
+          message: String(error?.message ?? error),
+          ...(isRiskControlError(error) ? { riskControl: true, code: error.code } : {}),
+        }),
       );
       return null;
     }
@@ -204,9 +207,9 @@ export function createBiliClient(deps = {}) {
    *  1. Best-effort `GET https://www.bilibili.com/` to harvest Set-Cookie
    *     (412 here is expected on datacenter IPs and NEVER trips risk control).
    *  2. `GET /x/frontend/finger/spi` for server-issued `buvid3`/`buvid4`
-   *     (risk-control 412/429/-352/-412 rethrows; other failures degrade locally).
+   *     (any failure, including risk control, degrades to local fingerprints).
    *  3. `POST GenWebTicket` for `bili_ticket` + `bili_ticket_expires`
-   *     (risk-control 412/429/-352/-412 rethrows; other failures degrade).
+   *     (any failure, including risk control, degrades to no ticket).
    *  4. Fill any missing device fingerprints locally.
    *
    * @param {number|string|null} [_mid]
@@ -255,10 +258,12 @@ export function createBiliClient(deps = {}) {
         if (typeof data.b_4 === 'string' && data.b_4) harvested.buvid4 = data.b_4;
       }
     } catch (error) {
-      if (isRiskControlError(error)) throw error;
       console.error(
         '[fav-duration] finger/spi unavailable, using local fingerprints',
-        JSON.stringify({ message: String(error?.message ?? error) }),
+        JSON.stringify({
+          message: String(error?.message ?? error),
+          ...(isRiskControlError(error) ? { riskControl: true, code: error.code } : {}),
+        }),
       );
     }
 
@@ -276,7 +281,7 @@ export function createBiliClient(deps = {}) {
 
   /**
    * Refresh only `bili_ticket` on an existing anonymous cookie string.
-   * Throws risk-control `BiliApiError`; degrades to returning `cookie` on other errors.
+   * Degrades to returning `cookie` on any failure, including risk control.
    * @param {string} cookie
    * @returns {Promise<string>}
    */

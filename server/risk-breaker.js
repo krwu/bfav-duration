@@ -3,7 +3,7 @@
  *
  * Pure Web Standard (no `node:*`), compatible with Node 24 (EdgeOne / ESA)
  * and Cloudflare `workerd`:
- *  - Cloudflare Workers uses `caches.default` (Cache API) + L1 isolate memory.
+ *  - Cloudflare Workers uses module-level instance memory (no PoP-wide broadcast).
  *  - EdgeOne / ESA uses optional KV (`BFAV_RISK_KV` binding or EdgeKV namespace)
  *    when configured, falling back seamlessly to module-level instance memory.
  */
@@ -11,7 +11,6 @@
 export const RISK_COOLDOWN_MS = 10 * 60 * 1000;
 export const RISK_MESSAGE = '上游限频，请10分钟后再尝试';
 export const RISK_KV_KEY = 'bfav:risk-cooldown-until';
-export const RISK_CACHE_URL = 'https://bfav-duration.internal/risk-cooldown-until';
 
 /** Parse stored value (plain number string or `{ blockedUntil }`). */
 function parseBlockedUntil(raw) {
@@ -81,40 +80,6 @@ export function createKvBreakerStore(kv) {
         await kv.put(RISK_KV_KEY, value);
       } catch {
         // Storage failures must not break API responses; L1 memory still protects the instance.
-      }
-    },
-  };
-}
-
-/**
- * Cloudflare Cache API store (`caches.default`), persisting cooldown across
- * cold starts within the same PoP without requiring a KV binding.
- * @param {{match: Function, put: Function}} cache
- */
-export function createCacheApiBreakerStore(cache) {
-  return {
-    async get() {
-      try {
-        const response = await cache.match(RISK_CACHE_URL);
-        if (!response) return 0;
-        const body = await response.json();
-        return parseBlockedUntil(body);
-      } catch {
-        return 0;
-      }
-    },
-    async set(untilMs, ttlSec) {
-      try {
-        const response = new Response(JSON.stringify({ blockedUntil: untilMs }), {
-          status: 200,
-          headers: {
-            'content-type': 'application/json',
-            'cache-control': `public, max-age=${ttlSec}`,
-          },
-        });
-        await cache.put(RISK_CACHE_URL, response);
-      } catch {
-        // Cache write errors degrade gracefully to L1 memory.
       }
     },
   };

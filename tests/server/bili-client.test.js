@@ -149,36 +149,50 @@ describe('bootstrap — full anonymous session (home -> finger/spi -> GenWebTick
     expect(cookie.split('; ')).toHaveLength(6);
   });
 
-  it('throws a risk-control error when finger/spi returns HTTP 412 without retrying', async () => {
+  it.each([
+    ['HTTP 412', new Response('', { status: 412 }), { code: 412 }],
+    ['HTTP 429', new Response('', { status: 429 }), { code: 429 }],
+    ['business -352', jsonResponse({ code: -352, message: '风控' }), { code: -352 }],
+  ])('degrades finger/spi %s to local fingerprints without tripping risk control', async (_label, spiRes, expected) => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { client, calls } = clientWith([
       initResponse(),
-      new Response('', { status: 412 }),
+      spiRes,
+      jsonResponse(ticketSample),
     ]);
-    await expect(client.bootstrap(1)).rejects.toMatchObject({
-      name: 'BiliApiError',
-      stage: 'spi',
-      code: 412,
-      isRiskControl: true,
-    });
-    expect(calls).toHaveLength(2);
+    const cookie = await client.bootstrap(1);
+    expect(calls).toHaveLength(3);
+    expect(cookie).toMatch(/^buvid3=[0-9A-F-]+infoc; b_nut=1700000000;/);
+    expect(cookie).not.toContain(`buvid3=${spiSample.data.b_3}`);
+    expect(cookie).toContain(`bili_ticket=${ticketSample.data.ticket}`);
+    expect(spy).toHaveBeenCalledWith(
+      '[fav-duration] finger/spi unavailable, using local fingerprints',
+      expect.stringContaining(`"code":${expected.code}`),
+    );
   });
 
-  it('throws a risk-control error when GenWebTicket returns -352 without retrying', async () => {
+  it.each([
+    ['HTTP 412', new Response('', { status: 412 }), { code: 412 }],
+    ['business -352', jsonResponse({ code: -352, message: '风控' }), { code: -352 }],
+  ])('degrades GenWebTicket %s to no ticket without tripping risk control', async (_label, ticketRes, expected) => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { client, calls } = clientWith([
       initResponse(),
       jsonResponse(spiSample),
-      jsonResponse({ code: -352, message: '风控' }),
+      ticketRes,
     ]);
-    await expect(client.bootstrap(1)).rejects.toMatchObject({
-      name: 'BiliApiError',
-      stage: 'web-ticket',
-      code: -352,
-      isRiskControl: true,
-    });
+    const cookie = await client.bootstrap(1);
     expect(calls).toHaveLength(3);
+    expect(cookie).toContain(`buvid3=${spiSample.data.b_3}`);
+    expect(cookie).not.toContain('bili_ticket=');
+    expect(spy).toHaveBeenCalledWith(
+      '[fav-duration] web-ticket unavailable, continuing without ticket',
+      expect.stringContaining(`"code":${expected.code}`),
+    );
   });
 
-  it('refreshWebTicket updates bili_ticket on an existing cookie and throws on risk control', async () => {
+  it('refreshWebTicket updates bili_ticket and keeps the existing cookie on risk control', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { client } = clientWith([
       jsonResponse(ticketSample),
       new Response('', { status: 429 }),
@@ -186,11 +200,11 @@ describe('bootstrap — full anonymous session (home -> finger/spi -> GenWebTick
     const refreshed = await client.refreshWebTicket('buvid3=X; bili_ticket=OLD; bili_ticket_expires=1');
     expect(refreshed).toContain(`bili_ticket=${ticketSample.data.ticket}`);
     expect(refreshed).toContain('bili_ticket_expires=1700259200');
-    await expect(client.refreshWebTicket(refreshed)).rejects.toMatchObject({
-      stage: 'web-ticket',
-      code: 429,
-      isRiskControl: true,
-    });
+    await expect(client.refreshWebTicket(refreshed)).resolves.toBe(refreshed);
+    expect(spy).toHaveBeenCalledWith(
+      '[fav-duration] web-ticket unavailable, continuing without ticket',
+      expect.stringContaining('"code":429'),
+    );
   });
 
   it('still treats a 412 on a JSON API as a fatal risk-control error with ZERO retries', async () => {

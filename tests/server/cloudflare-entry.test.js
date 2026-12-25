@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import worker, { CF_DEPS, handleCloudflareRequest } from '../../cloudflare/index.js';
 import { createBiliClient } from '../../server/bili-client.js';
 import { createRateLimiter } from '../../server/rate-limit.js';
-import { createRiskBreaker, RISK_MESSAGE } from '../../server/risk-breaker.js';
+import { createRiskBreaker, defaultRiskBreaker, RISK_MESSAGE } from '../../server/risk-breaker.js';
 import { createAnonSessionCache } from '../../server/anon-session.js';
 import { NOW, cookieFrom, fixedBytes } from './helpers.js';
 
@@ -15,6 +15,7 @@ const fixture = (name) =>
 const foldersSample = fixture('folders.json');
 const mediaSample = fixture('resource-list-p1.json');
 const pagelistSample = fixture('pagelist.json');
+const ticketSample = fixture('gen-web-ticket.json');
 
 const request = (path, init = {}) => new Request(`https://example.com${path}`, init);
 const withCookie = (path, cookie) => request(path, { headers: { cookie } });
@@ -183,19 +184,53 @@ describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)
     expect(calls).toHaveLength(3);
   });
 
-  it('trips global Cache API cooldown on -352 and returns 503 for subsequent users', async () => {
-    const cacheMap = new Map();
-    vi.stubGlobal('caches', {
-      default: {
-        match: vi.fn(async (url) => {
-          const r = cacheMap.get(url);
-          return r ? r.clone() : undefined;
-        }),
-        put: vi.fn(async (url, res) => {
-          cacheMap.set(url, res);
-        }),
-      },
+  it('does not trip the breaker when bootstrap finger/spi returns HTTP 412 on a datacenter egress IP', async () => {
+    const calls = [];
+    const fetchImpl = vi.fn(async (url) => {
+      calls.push(url);
+      if (url === 'https://www.bilibili.com/') {
+        return new Response('<html>验证码</html>', { status: 412 });
+      }
+      if (url.includes('/x/frontend/finger/spi')) {
+        return new Response('', { status: 412 });
+      }
+      if (url.includes('GenWebTicket')) {
+        return new Response(JSON.stringify(ticketSample), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/x/v3/fav/resource/list')) {
+        return new Response(JSON.stringify(mediaSample), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected upstream request: ${url}`);
     });
+    const client = createBiliClient({ fetchImpl, timeoutMs: 0, retries: 0, now: () => NOW, rng: () => 0.5 });
+    const { deps } = biliEnvironment();
+    const { client: _ignoredClient, ...restDeps } = deps;
+    const run = (req) => handleCloudflareRequest(req, {}, { ...restDeps, client });
+
+    const cookie = cookieFrom(await run(request('/api/ticket')));
+    const page = await run(
+      request('/api/media-page?mediaId=900000001&pn=1', {
+        headers: { cookie },
+      }),
+    );
+    expect(page.status).toBe(200);
+    expect((await page.json()).medias).toHaveLength(mediaSample.data.medias.length);
+    expect(calls).toHaveLength(4);
+    expect(await (await run(request('/api/ticket'))).json()).toMatchObject({ riskBlocked: false });
+  });
+
+  it('uses instance memory (never caches.default) for the 10-min risk cooldown on -352', async () => {
+    const cache = {
+      match: vi.fn(async () => undefined),
+      put: vi.fn(async () => {}),
+    };
+    vi.stubGlobal('caches', { default: cache });
     try {
       const { deps } = biliEnvironment();
       const failing = createBiliClient({
@@ -222,11 +257,13 @@ describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)
         error: { stage: 'risk-control', code: 'upstream-risk-control', message: RISK_MESSAGE },
       });
       expect(cookieFrom(res)).toContain('fav_ticket=');
-      expect(cacheMap.size).toBe(1);
+      expect(cache.match).not.toHaveBeenCalled();
+      expect(cache.put).not.toHaveBeenCalled();
 
       const ticketRes = await run(request('/api/ticket'));
       expect(await ticketRes.json()).toMatchObject({ riskBlocked: true });
     } finally {
+      defaultRiskBreaker.reset();
       vi.unstubAllGlobals();
     }
   });

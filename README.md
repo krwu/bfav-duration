@@ -12,7 +12,7 @@
 - **分P选择后统计**：拉取收藏夹视频列表后，只有**存在多 P 视频**时才会展示分P选择层（默认全选，可按视频或逐 P 勾选，实时显示「已选 x / y 个分P，合计时长」），点击「确认统计」后才做最终统计；没有多 P 视频的收藏夹直接出结果，不产生任何分P查询。
 - **自动记忆偏好与本地缓存**：记住上次使用的 `mid` 与收藏夹 ID；按 UID 查询到的公开收藏夹列表在浏览器 `localStorage` 中缓存 10 分钟，相同 UID 10 分钟内直接取本地列表，不重复请求上游。
 - **统计结果与明细**：展示视频数量、总时长（`时:分:秒`）、逐条视频明细（多 P 视频列出所选分P）、跳过数量及告警提示。
-- **降频与风控熔断保护**：服务端优先通过上游 bootstrap 补齐设备指纹与 `bili_ticket`，前端自动拉长翻页与多 P 查询间隔；一旦上游触发风控（HTTP 412/429 或业务码 `-352`/`-412`），服务端立即停止重试并熔断 10 分钟（全站提示「上游限频，请10分钟后再尝试」），前端同步锁定 10 分钟避免重复触发。
+- **降频与风控熔断保护**：服务端优先通过上游 bootstrap 补齐设备指纹与 `bili_ticket`，前端自动拉长翻页与多 P 查询间隔；bootstrap 阶段（首页 / `finger/spi` / `GenWebTicket`）遇到风控时仅降级为本地指纹继续，不触发熔断；一旦业务接口触发风控（HTTP 412/429 或业务码 `-352`/`-412`），服务端立即停止重试并熔断 10 分钟（提示「上游限频，请10分钟后再尝试」），前端同步锁定 10 分钟避免重复触发。
 - **零配置**：默认无需填写 B 站账号 Cookie、Token、KV 或数据库；仅支持读取公开收藏夹。
 
 ## 手动部署
@@ -21,7 +21,7 @@
 
 > **全局 10 分钟风控熔断存储说明（可选增强）**：
 > - **EdgeOne Makers / 阿里云 ESA**：未配置 KV 时自动降级使用实例内存保存熔断状态；如需在多实例或冷启动间严格共享 10 分钟全局熔断，可绑定各平台免费额度的 KV（见下文对应章节）。
-> - **Cloudflare Workers**：默认直接使用原生 Cache API（`caches.default`）在边缘节点持久保存 10 分钟熔断状态，无需额外绑定 KV。
+> - **Cloudflare Workers**：默认与 EdgeOne / ESA 未配 KV 时一致，熔断状态保存在实例内存中，不通过 `caches.default` 广播到整个数据中心（避免海外机房出口偶发 bootstrap 风控锁住全部用户）。
 
 ### 1. 腾讯云 EdgeOne Makers
 
@@ -94,7 +94,7 @@ npx wrangler login          # 或在环境变量中注入 CLOUDFLARE_API_TOKEN
 npx wrangler deploy
 ```
 
-配置文件为 [`wrangler.jsonc`](./wrangler.jsonc)（静态目录 `./dist`，Worker 入口 `./cloudflare/index.js`）。全局 10 分钟风控熔断直接使用 Cloudflare 原生 `caches.default` Cache API，无需配置 KV 绑定。
+配置文件为 [`wrangler.jsonc`](./wrangler.jsonc)（静态目录 `./dist`，Worker 入口 `./cloudflare/index.js`）。全局 10 分钟风控熔断使用实例内存，无需配置 KV 绑定，也不会把单次上游风控广播到整个数据中心。
 
 #### 方式 B：Cloudflare Workers Builds（GitHub / GitLab 镜像适用）
 
