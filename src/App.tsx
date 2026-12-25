@@ -1,5 +1,5 @@
 import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
-import { createInitialState, reducer, type Folder } from './reducer';
+import { createInitialState, reducer, type Folder, type SummaryItem } from './reducer';
 import {
   clearRiskBlockedUntil,
   loadCachedFolders,
@@ -11,8 +11,18 @@ import {
 } from './storage';
 import { resolveSubmission } from './input';
 import { acquireTicket, getFolders, isRiskControlError, RISK_LIMIT_MESSAGE } from './api';
-import { collectSummary } from './collect-summary';
-import { sourceLabel } from './format';
+import { collectMediaList, collectPartGroups, type CollectProgress } from './collect';
+import {
+  groupTotals,
+  multiPartMedias,
+  partKey,
+  selectionTotals,
+  summarizeSelection,
+  type PartGroup,
+  type PartSelection,
+} from './part-selection';
+import { skipReasonLabel, sourceLabel } from './format';
+import { formatHMS } from '../shared/duration.js';
 
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : '请求失败，请稍后重试';
@@ -54,15 +64,14 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [state.riskBlockedUntil]);
 
-  // Persist mid / folder id / the multi-part toggle so returning users are
-  // prefilled. Best-effort: storage.ts swallows private-mode errors.
+  // Persist mid / folder id so returning users are prefilled. Best-effort:
+  // storage.ts swallows private-mode errors.
   useEffect(() => {
     saveValues({
       mid: state.midInput.trim() || undefined,
       mediaId: state.favIdInput.trim() || undefined,
-      allParts: state.allParts,
     });
-  }, [state.midInput, state.favIdInput, state.allParts]);
+  }, [state.midInput, state.favIdInput]);
 
   function changeMode(mode: 'mid' | 'favId') {
     setFieldError(null);
@@ -107,8 +116,9 @@ export default function App() {
     }
   }
 
-  async function submitFavId(event: FormEvent) {
+  function submitFavId(event: FormEvent) {
     event.preventDefault();
+    if (isRiskBlocked) return;
     const submission = resolveSubmission(state.favIdInput, 'favId');
     if (!submission.ok) {
       setFieldError(submission.message);
@@ -120,35 +130,62 @@ export default function App() {
       mid: submission.mid === null ? undefined : String(submission.mid),
     });
     dispatch({ type: 'SUBMIT_FAVID', mediaId: submission.mediaId, mid: submission.mid });
+    void run(submission.mediaId, submission.mid);
   }
 
   function selectFolder(folder: Folder) {
     saveValues({ mediaId: String(folder.mediaId) });
     dispatch({ type: 'SELECT_FOLDER', folder });
+    void run(folder.mediaId, state.mid);
   }
 
-  async function start() {
-    if (state.mediaId === null || isRiskBlocked) return;
+  /**
+   * One statistic run: read the folder list, then — only when the folder holds
+   * multi-part videos — fetch their part lists so the user can choose. The
+   * final statistic is computed after the user confirms the selection.
+   */
+  async function run(mediaId: number, mid: number | null) {
+    if (isRiskBlocked) return;
     const runId = runIdRef.current + 1;
     runIdRef.current = runId;
     dispatch({ type: 'START' });
+    const report = (progress: CollectProgress) => {
+      if (runIdRef.current !== runId) return;
+      dispatch({ type: 'PROGRESS', progress });
+    };
     try {
-      const summary = await collectSummary(
-        {
-          mediaId: state.mediaId,
-          allParts: state.allParts,
-          mid: state.mid,
-          session: state.session,
-        },
-        {
-          onProgress: (progress) => {
-            if (runIdRef.current !== runId) return;
-            dispatch({ type: 'PROGRESS', progress });
-          },
-        },
+      const list = await collectMediaList(
+        { mediaId, mid, session: state.session },
+        { onProgress: report },
       );
       if (runIdRef.current !== runId) return;
-      dispatch({ type: 'SUMMARY_OK', summary });
+      dispatch({
+        type: 'MEDIA_LIST_OK',
+        medias: list.medias,
+        folderTitle: list.folderTitle,
+        truncated: list.truncated,
+        session: list.session,
+      });
+
+      if (multiPartMedias(list.medias).length === 0) {
+        dispatch({
+          type: 'SUMMARY_OK',
+          summary: summarizeSelection({
+            medias: list.medias,
+            folderTitle: list.folderTitle,
+            mediaId,
+            partial: list.truncated,
+          }),
+        });
+        return;
+      }
+
+      const parts = await collectPartGroups(
+        { medias: list.medias, mid, session: list.session },
+        { onProgress: report },
+      );
+      if (runIdRef.current !== runId) return;
+      dispatch({ type: 'PARTS_READY', groups: parts.groups, session: parts.session });
     } catch (error) {
       if (runIdRef.current !== runId) return;
       if (isRiskControlError(error)) {
@@ -158,12 +195,32 @@ export default function App() {
     }
   }
 
+  function confirmSelection() {
+    dispatch({
+      type: 'SUMMARY_OK',
+      summary: summarizeSelection({
+        medias: state.medias,
+        groups: state.partGroups,
+        selection: state.selection,
+        folderTitle: state.folderTitle,
+        mediaId: state.mediaId,
+        partial: state.truncated,
+      }),
+    });
+  }
+
   function abandonInFlight() {
     runIdRef.current += 1;
   }
 
+  function backToInput() {
+    abandonInFlight();
+    dispatch({ type: 'BACK_TO_INPUT' });
+  }
+
   const isMid = state.mode === 'mid';
   const inputValue = isMid ? state.midInput : state.favIdInput;
+  const singleCount = Math.max(0, state.medias.length - state.partGroups.length);
 
   return (
     <div className="app">
@@ -230,7 +287,7 @@ export default function App() {
                   : '可填入收藏夹链接或收藏夹 ID。'}
               </p>
               <button className="primary" type="submit" disabled={isRiskBlocked}>
-                {isMid ? '查询收藏夹' : '下一步'}
+                {isMid ? '查询收藏夹' : '开始统计'}
               </button>
             </form>
           </section>
@@ -257,49 +314,8 @@ export default function App() {
                 </li>
               ))}
             </ul>
-            <button
-              className="ghost"
-              type="button"
-              onClick={() => {
-                abandonInFlight();
-                dispatch({ type: 'BACK_TO_INPUT' });
-              }}
-            >
+            <button className="ghost" type="button" onClick={backToInput}>
               重新输入
-            </button>
-          </section>
-        )}
-
-        {state.step === 'config' && (
-          <section className="card">
-            <h2>统计设置</h2>
-            <p className="hint">
-              {state.folderTitle ? `收藏夹：${state.folderTitle}` : `收藏夹 id：${state.mediaId}`}
-            </p>
-            <label className="toggle" htmlFor="all-parts">
-              <input
-                id="all-parts"
-                type="checkbox"
-                checked={state.allParts}
-                onChange={() => dispatch({ type: 'TOGGLE_ALL_PARTS' })}
-              />
-              <span>
-                <strong>统计多 P 时长</strong>
-                <small>关闭时，多 P 视频只计入第 1P 的时长</small>
-              </span>
-            </label>
-            <button className="primary" type="button" onClick={start} disabled={isRiskBlocked}>
-              开始统计
-            </button>
-            <button
-              className="ghost"
-              type="button"
-              onClick={() => {
-                abandonInFlight();
-                dispatch({ type: 'BACK_TO_INPUT' });
-              }}
-            >
-              更换收藏夹
             </button>
           </section>
         )}
@@ -309,10 +325,29 @@ export default function App() {
             <div className="spinner" />
             <p>
               {state.progress?.phase === 'parts'
-                ? `正在查询多 P 时长（${state.progress.loaded}/${state.progress.total ?? 0}）…`
-                : `已读取 ${state.progress?.loaded ?? 0} 条…`}
+                ? `正在查询分P信息（${state.progress.loaded}/${state.progress.total ?? 0}）…`
+                : `正在读取收藏夹视频列表… 已读取 ${state.progress?.loaded ?? 0} 条`}
             </p>
           </section>
+        )}
+
+        {state.step === 'selectParts' && (
+          <PartSelectionView
+            groups={state.partGroups}
+            selection={state.selection}
+            singleCount={singleCount}
+            folderTitle={state.folderTitle}
+            mediaId={state.mediaId}
+            truncated={state.truncated}
+            disabled={isRiskBlocked}
+            onTogglePart={(key, checked) => dispatch({ type: 'TOGGLE_PART', key, checked })}
+            onToggleGroup={(groupKey, checked) =>
+              dispatch({ type: 'SET_GROUP_SELECTION', groupKey, checked })
+            }
+            onSetAll={(checked) => dispatch({ type: 'SET_ALL_SELECTION', checked })}
+            onConfirm={confirmSelection}
+            onCancel={backToInput}
+          />
         )}
 
         {state.step === 'error' && (
@@ -320,24 +355,19 @@ export default function App() {
             <span className="error-icon">!</span>
             <h2>统计失败</h2>
             <p className="error-text">{state.error}</p>
-            <button
-              className="primary"
-              type="button"
-              onClick={() => {
-                abandonInFlight();
-                dispatch({ type: state.mediaId === null ? 'BACK_TO_INPUT' : 'BACK_TO_CONFIG' });
-              }}
-            >
-              返回修改
-            </button>
-            <button
-              className="ghost"
-              type="button"
-              onClick={() => {
-                abandonInFlight();
-                dispatch({ type: 'BACK_TO_INPUT' });
-              }}
-            >
+            {state.mediaId !== null && (
+              <button
+                className="primary"
+                type="button"
+                onClick={() => {
+                  if (state.mediaId !== null) void run(state.mediaId, state.mid);
+                }}
+                disabled={isRiskBlocked}
+              >
+                重试
+              </button>
+            )}
+            <button className="ghost" type="button" onClick={backToInput}>
               重新输入
             </button>
           </section>
@@ -347,12 +377,13 @@ export default function App() {
           <ResultView
             summary={state.summary}
             mediaId={state.mediaId}
+            canReselect={state.partGroups.length > 0}
             disabled={isRiskBlocked}
-            onRetry={start}
-            onChange={() => {
-              abandonInFlight();
-              dispatch({ type: 'BACK_TO_INPUT' });
+            onRetry={() => {
+              if (state.mediaId !== null) void run(state.mediaId, state.mid);
             }}
+            onReselect={() => dispatch({ type: 'BACK_TO_SELECTION' })}
+            onChange={backToInput}
           />
         )}
       </main>
@@ -371,17 +402,168 @@ export default function App() {
   );
 }
 
+function PartSelectionView({
+  groups,
+  selection,
+  singleCount,
+  folderTitle,
+  mediaId,
+  truncated,
+  disabled,
+  onTogglePart,
+  onToggleGroup,
+  onSetAll,
+  onConfirm,
+  onCancel,
+}: {
+  groups: PartGroup[];
+  selection: PartSelection;
+  singleCount: number;
+  folderTitle: string;
+  mediaId: number | null;
+  truncated: boolean;
+  disabled: boolean;
+  onTogglePart: (key: string, checked: boolean) => void;
+  onToggleGroup: (groupKey: string, checked: boolean) => void;
+  onSetAll: (checked: boolean) => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const totals = selectionTotals(groups, selection);
+  return (
+    <section className="card">
+      <h2>选择需要统计的分P</h2>
+      <p className="hint">
+        {folderTitle ? `收藏夹：${folderTitle} · ` : mediaId !== null ? `收藏夹 id：${mediaId} · ` : ''}
+        共 {groups.length} 个多P视频，默认全选；另有 {singleCount} 个单P视频默认全部计入。勾选完成后点击「确认统计」。
+      </p>
+      {truncated && <p className="warning">⚠ 已达到分页/数量上限，收藏夹可能未读取完整。</p>}
+
+      <div className="part-toolbar">
+        <button type="button" className="chip" onClick={() => onSetAll(true)}>
+          全选
+        </button>
+        <button type="button" className="chip" onClick={() => onSetAll(false)}>
+          全不选
+        </button>
+        <span className="part-summary">
+          已选 {totals.selected} / {totals.selectable} 个分P，合计 {formatHMS(totals.seconds)}
+        </span>
+      </div>
+
+      <ul className="group-list">
+        {groups.map((group) => (
+          <PartGroupView
+            key={group.key || group.title}
+            group={group}
+            selection={selection}
+            onTogglePart={onTogglePart}
+            onToggleGroup={onToggleGroup}
+          />
+        ))}
+      </ul>
+
+      <button className="primary" type="button" onClick={onConfirm} disabled={disabled}>
+        确认统计
+      </button>
+      <button className="ghost" type="button" onClick={onCancel}>
+        更换收藏夹
+      </button>
+    </section>
+  );
+}
+
+function PartGroupView({
+  group,
+  selection,
+  onTogglePart,
+  onToggleGroup,
+}: {
+  group: PartGroup;
+  selection: PartSelection;
+  onTogglePart: (key: string, checked: boolean) => void;
+  onToggleGroup: (groupKey: string, checked: boolean) => void;
+}) {
+  const totals = groupTotals(group, selection);
+  const allSelected = totals.selectable > 0 && totals.selected === totals.selectable;
+  const partial = totals.selected > 0 && totals.selected < totals.selectable;
+
+  return (
+    <li className="part-group">
+      <div className="part-group-head">
+        {!group.error && (
+          <input
+            type="checkbox"
+            aria-label={`全选「${group.title}」的分P`}
+            checked={allSelected}
+            disabled={totals.selectable === 0}
+            ref={(element) => {
+              if (element) element.indeterminate = partial;
+            }}
+            onChange={(event) => onToggleGroup(group.key, event.target.checked)}
+          />
+        )}
+        <span className="part-group-title">{group.title}</span>
+        <span className="part-group-meta">
+          {group.error
+            ? `${group.partCount} P`
+            : `${totals.selected}/${totals.selectable} P · ${formatHMS(totals.seconds)}`}
+        </span>
+      </div>
+
+      {group.error ? (
+        <p className="warning">获取分P失败：{group.error}（该视频不会计入统计）</p>
+      ) : (
+        <>
+          <ul className="part-list">
+            {group.parts.map((part) => {
+              const key = partKey(group.key, part.index);
+              const invalid = part.duration === null;
+              return (
+                <li key={key}>
+                  <label className={invalid ? 'part-row invalid' : 'part-row'}>
+                    <input
+                      type="checkbox"
+                      checked={!invalid && selection[key] === true}
+                      disabled={invalid}
+                      onChange={(event) => onTogglePart(key, event.target.checked)}
+                    />
+                    <span className="part-idx">P{part.index}</span>
+                    <span className="part-title">{part.title}</span>
+                    <span className="part-dur">
+                      {invalid ? '时长无效' : formatHMS(part.duration as number)}
+                    </span>
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+          {group.parts.length !== group.partCount && (
+            <p className="hint">
+              提示：列表标记为 {group.partCount} P，分P接口实际返回 {group.parts.length} 个
+            </p>
+          )}
+        </>
+      )}
+    </li>
+  );
+}
+
 function ResultView({
   summary,
   mediaId,
+  canReselect,
   disabled,
   onRetry,
+  onReselect,
   onChange,
 }: {
   summary: NonNullable<ReturnType<typeof createInitialState>['summary']>;
   mediaId: number | null;
+  canReselect: boolean;
   disabled: boolean;
   onRetry: () => void;
+  onReselect: () => void;
   onChange: () => void;
 }) {
   return (
@@ -424,9 +606,21 @@ function ResultView({
                 </div>
                 <div className="item-meta">
                   <span>{item.bvid}</span>
-                  <span>{item.partCount} P</span>
+                  <span>{partMeta(item)}</span>
                   <span className={`tag tag-${item.source}`}>{sourceLabel(item.source)}</span>
+                  {item.skipped && item.reason && <span>{skipReasonLabel(item.reason)}</span>}
                 </div>
+                {item.parts && item.parts.length > 0 && (
+                  <ul className="item-parts">
+                    {item.parts.map((part) => (
+                      <li key={part.index}>
+                        <span className="part-idx">P{part.index}</span>
+                        <span className="part-title">{part.title}</span>
+                        <span className="part-dur">{formatHMS(part.seconds)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </li>
             ))}
           </ul>
@@ -434,7 +628,12 @@ function ResultView({
       </section>
 
       <section className="card actions">
-        <button className="primary" type="button" onClick={onRetry} disabled={disabled}>
+        {canReselect && (
+          <button className="primary" type="button" onClick={onReselect} disabled={disabled}>
+            重新选择分P
+          </button>
+        )}
+        <button className={canReselect ? 'ghost' : 'primary'} type="button" onClick={onRetry} disabled={disabled}>
           重新统计
         </button>
         <button className="ghost" type="button" onClick={onChange}>
@@ -443,4 +642,11 @@ function ResultView({
       </section>
     </>
   );
+}
+
+function partMeta(item: SummaryItem): string {
+  if (item.selectedPartCount !== undefined) {
+    return `已选 ${item.selectedPartCount}/${item.partCount} P`;
+  }
+  return `${item.partCount} P`;
 }

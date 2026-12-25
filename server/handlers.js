@@ -371,7 +371,9 @@ export async function handleMediaPage(request, deps = {}) {
 }
 
 /**
- * GET /api/part-duration?bvid=<bvid>&mid=<optional> — needs an active run.
+ * GET /api/part-duration?bvid=<bvid>&mid=<optional> — the full part list of a
+ * video (`{index, title, duration}`; `duration` is null when upstream gives no
+ * usable value). Needs an active run.
  * @param {Request} request
  * @param {{client?: ReturnType<typeof createBiliClient>, localSessionOnly?: boolean}} [deps]
  */
@@ -397,8 +399,8 @@ export async function handlePartDuration(request, deps = {}) {
   try {
     const client = makeClient(deps);
     const cookie = await resolveCookie(request, mid, deps, client);
-    const duration = await client.fetchFirstPartDuration(bvid, cookie);
-    return jsonResponse(withSession({ ok: true, bvid, duration }, cookie));
+    const parts = await client.fetchPartList(bvid, cookie);
+    return jsonResponse(withSession({ ok: true, bvid, parts }, cookie));
   } catch (error) {
     return handleUpstreamFailure(error, { auth, breaker, deps });
   }

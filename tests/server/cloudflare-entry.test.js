@@ -170,7 +170,15 @@ describe('Cloudflare Workers full flow (contract mock at the Bilibili transport)
       }),
     );
     expect(part.status).toBe(200);
-    expect(await part.json()).toMatchObject({ ok: true, bvid: 'BV1TG411W7yx', duration: pagelistSample.data[0].duration });
+    expect(await part.json()).toMatchObject({
+      ok: true,
+      bvid: 'BV1TG411W7yx',
+      parts: pagelistSample.data.map((item) => ({
+        index: item.page,
+        title: item.part,
+        duration: item.duration,
+      })),
+    });
 
     expect(calls).toHaveLength(3);
   });

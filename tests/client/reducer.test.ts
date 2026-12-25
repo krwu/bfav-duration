@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createInitialState, reducer } from '../../src/reducer';
 import type { Folder, Summary } from '../../src/reducer';
+import type { Media, PartGroup } from '../../src/part-selection';
 
 const folder: Folder = { mediaId: 900000001, fid: 90000001, title: '示例UP主', mediaCount: 29 };
 
@@ -19,13 +20,35 @@ const summary: Summary = {
   warnings: [],
 };
 
+const medias: Media[] = [
+  { id: 1, bvid: 'BV1TG411W7yx', title: '单P', page: 1, duration: 100 },
+  { id: 2, bvid: 'BV1pBxjeGEPb', title: '多P', page: 2, duration: 400 },
+];
+
+const groups: PartGroup[] = [
+  {
+    key: 'BV1pBxjeGEPb',
+    bvid: 'BV1pBxjeGEPb',
+    title: '多P',
+    partCount: 2,
+    parts: [
+      { index: 1, title: 'P1', duration: 200 },
+      { index: 2, title: 'P2', duration: 120 },
+    ],
+    error: null,
+  },
+];
+
 describe('createInitialState', () => {
-  it('starts in the input step with allParts OFF', () => {
+  it('starts in the input step with an empty run', () => {
     const state = createInitialState();
     expect(state.step).toBe('input');
     expect(state.mode).toBe('favId');
-    expect(state.allParts).toBe(false);
     expect(state.folders).toEqual([]);
+    expect(state.medias).toEqual([]);
+    expect(state.partGroups).toEqual([]);
+    expect(state.selection).toEqual({});
+    expect(state.truncated).toBe(false);
     expect(state.summary).toBeNull();
     expect(state.session).toBeNull();
     expect(state.progress).toBeNull();
@@ -45,11 +68,10 @@ describe('createInitialState', () => {
   });
 
   it('autofills a stored mid and defaults to mid mode', () => {
-    const state = createInitialState({ mid: '100000001', mediaId: '900000001', allParts: true });
+    const state = createInitialState({ mid: '100000001', mediaId: '900000001' });
     expect(state.mode).toBe('mid');
     expect(state.midInput).toBe('100000001');
     expect(state.favIdInput).toBe('900000001');
-    expect(state.allParts).toBe(true);
   });
 
   it('stays in favId mode when only a folder id was stored', () => {
@@ -97,17 +119,19 @@ describe('reducer — input handling', () => {
     expect(fail.error).toBe('风控');
   });
 
-  it('SELECT_FOLDER records mediaId/title and moves to config', () => {
+  it('SELECT_FOLDER records mediaId/title and starts loading the video list', () => {
     const state = reducer(
-      { ...createInitialState(), folders: [folder] },
+      { ...createInitialState(), folders: [folder], summary, error: 'old' },
       { type: 'SELECT_FOLDER', folder },
     );
-    expect(state.step).toBe('config');
+    expect(state.step).toBe('loading');
     expect(state.mediaId).toBe(900000001);
     expect(state.folderTitle).toBe('示例UP主');
+    expect(state.summary).toBeNull();
+    expect(state.error).toBeNull();
   });
 
-  it('SUBMIT_FAVID skips the folder list and keeps the forwarded mid', () => {
+  it('SUBMIT_FAVID skips the folder list, keeps the forwarded mid and starts loading', () => {
     const state = reducer(
       {
         ...createInitialState(),
@@ -116,7 +140,7 @@ describe('reducer — input handling', () => {
       },
       { type: 'SUBMIT_FAVID', mediaId: 900000001, mid: 28802351 },
     );
-    expect(state.step).toBe('config');
+    expect(state.step).toBe('loading');
     expect(state.mediaId).toBe(900000001);
     expect(state.mid).toBe(28802351);
     expect(state.midInput).toBe('28802351');
@@ -136,23 +160,91 @@ describe('reducer — input handling', () => {
     expect(state.midInput).toBe('100000001');
     expect(state.favIdInput).toBe('900000001');
   });
-
-  it('TOGGLE_ALL_PARTS flips the flag', () => {
-    const config = reducer(createInitialState(), { type: 'SUBMIT_FAVID', mediaId: 1 });
-    expect(reducer(config, { type: 'TOGGLE_ALL_PARTS' }).allParts).toBe(true);
-    const on = reducer(config, { type: 'TOGGLE_ALL_PARTS' });
-    expect(reducer(on, { type: 'TOGGLE_ALL_PARTS' }).allParts).toBe(false);
-  });
 });
 
 describe('reducer — statistics flow', () => {
-  it('START → SUMMARY_OK → result', () => {
-    const config = reducer(createInitialState(), { type: 'SUBMIT_FAVID', mediaId: 1 });
-    const loading = reducer(config, { type: 'START' });
-    expect(loading.step).toBe('loading');
-    expect(loading.error).toBeNull();
-    expect(loading.progress).toEqual({ phase: 'pages', loaded: 0 });
-    const progressed = reducer(loading, { type: 'PROGRESS', progress: { phase: 'parts', loaded: 2, total: 3 } });
+  const loading = reducer(createInitialState(), { type: 'SUBMIT_FAVID', mediaId: 900000001 });
+
+  it('START clears the previous run and reports page progress', () => {
+    const dirty = { ...loading, medias, partGroups: groups, summary, error: 'old' };
+    const started = reducer(dirty, { type: 'START' });
+    expect(started.step).toBe('loading');
+    expect(started.medias).toEqual([]);
+    expect(started.partGroups).toEqual([]);
+    expect(started.selection).toEqual({});
+    expect(started.summary).toBeNull();
+    expect(started.error).toBeNull();
+    expect(started.progress).toEqual({ phase: 'pages', loaded: 0 });
+  });
+
+  it('MEDIA_LIST_OK stores the fetched list and session', () => {
+    const state = reducer(loading, {
+      type: 'MEDIA_LIST_OK',
+      medias,
+      folderTitle: '示例UP主',
+      truncated: true,
+      session: 'tok',
+    });
+    expect(state.medias).toEqual(medias);
+    expect(state.folderTitle).toBe('示例UP主');
+    expect(state.truncated).toBe(true);
+    expect(state.session).toBe('tok');
+    expect(state.step).toBe('loading');
+  });
+
+  it('MEDIA_LIST_OK keeps the folder title when the list has none', () => {
+    const withTitle = reducer(createInitialState(), { type: 'SELECT_FOLDER', folder });
+    const state = reducer(withTitle, {
+      type: 'MEDIA_LIST_OK',
+      medias,
+      folderTitle: '',
+      truncated: false,
+    });
+    expect(state.folderTitle).toBe('示例UP主');
+  });
+
+  it('PARTS_READY opens the part selection with every valid part ticked', () => {
+    const listed = reducer(loading, {
+      type: 'MEDIA_LIST_OK',
+      medias,
+      folderTitle: '示例UP主',
+      truncated: false,
+      session: 'tok',
+    });
+    const state = reducer(listed, { type: 'PARTS_READY', groups, session: 'tok2' });
+    expect(state.step).toBe('selectParts');
+    expect(state.partGroups).toEqual(groups);
+    expect(state.selection).toEqual({ 'BV1pBxjeGEPb#1': true, 'BV1pBxjeGEPb#2': true });
+    expect(state.session).toBe('tok2');
+  });
+
+  it('TOGGLE_PART / SET_GROUP_SELECTION / SET_ALL_SELECTION only touch the selection', () => {
+    const selecting = reducer(loading, { type: 'PARTS_READY', groups });
+    const off = reducer(selecting, { type: 'TOGGLE_PART', key: 'BV1pBxjeGEPb#1', checked: false });
+    expect(off.selection).toEqual({ 'BV1pBxjeGEPb#1': false, 'BV1pBxjeGEPb#2': true });
+    expect(off.step).toBe('selectParts');
+
+    const groupOff = reducer(selecting, {
+      type: 'SET_GROUP_SELECTION',
+      groupKey: 'BV1pBxjeGEPb',
+      checked: false,
+    });
+    expect(groupOff.selection).toEqual({ 'BV1pBxjeGEPb#1': false, 'BV1pBxjeGEPb#2': false });
+
+    const allOn = reducer(groupOff, { type: 'SET_ALL_SELECTION', checked: true });
+    expect(allOn.selection).toEqual({ 'BV1pBxjeGEPb#1': true, 'BV1pBxjeGEPb#2': true });
+  });
+
+  it('SET_GROUP_SELECTION ignores an unknown group', () => {
+    const selecting = reducer(loading, { type: 'PARTS_READY', groups });
+    expect(reducer(selecting, { type: 'SET_GROUP_SELECTION', groupKey: 'nope', checked: false })).toBe(
+      selecting,
+    );
+  });
+
+  it('PROGRESS → SUMMARY_OK → result', () => {
+    const started = reducer(loading, { type: 'START' });
+    const progressed = reducer(started, { type: 'PROGRESS', progress: { phase: 'parts', loaded: 2, total: 3 } });
     expect(progressed.progress).toEqual({ phase: 'parts', loaded: 2, total: 3 });
     const result = reducer(progressed, { type: 'SUMMARY_OK', summary });
     expect(result.step).toBe('result');
@@ -161,18 +253,26 @@ describe('reducer — statistics flow', () => {
   });
 
   it('SUMMARY_FAIL moves to error with a friendly message', () => {
-    const loading = { ...createInitialState(), step: 'loading' as const };
-    const error = reducer(loading, { type: 'SUMMARY_FAIL', message: '网络异常' });
+    const started = { ...createInitialState(), step: 'loading' as const };
+    const error = reducer(started, { type: 'SUMMARY_FAIL', message: '网络异常' });
     expect(error.step).toBe('error');
     expect(error.error).toBe('网络异常');
+    expect(error.progress).toBeNull();
   });
 
-  it('BACK_TO_CONFIG returns from error to config, keeping inputs', () => {
-    const error = { ...createInitialState({ mid: '1' }), step: 'error' as const, error: 'x' };
-    const back = reducer(error, { type: 'BACK_TO_CONFIG' });
-    expect(back.step).toBe('config');
-    expect(back.midInput).toBe('1');
-    expect(back.error).toBeNull();
+  it('BACK_TO_SELECTION returns from the result to the part selection, keeping the ticks', () => {
+    const selecting = reducer(loading, { type: 'PARTS_READY', groups });
+    const ticked = reducer(selecting, { type: 'TOGGLE_PART', key: 'BV1pBxjeGEPb#2', checked: false });
+    const result = reducer(ticked, { type: 'SUMMARY_OK', summary });
+    const back = reducer(result, { type: 'BACK_TO_SELECTION' });
+    expect(back.step).toBe('selectParts');
+    expect(back.summary).toBeNull();
+    expect(back.selection).toEqual({ 'BV1pBxjeGEPb#1': true, 'BV1pBxjeGEPb#2': false });
+  });
+
+  it('BACK_TO_SELECTION is a no-op when the folder has no multi-part video', () => {
+    const result = { ...createInitialState(), step: 'result' as const, summary };
+    expect(reducer(result, { type: 'BACK_TO_SELECTION' })).toBe(result);
   });
 
   it('BACK_TO_INPUT clears the selection but keeps typed inputs', () => {
@@ -182,12 +282,18 @@ describe('reducer — statistics flow', () => {
       mediaId: 900000001,
       folderTitle: '示例UP主',
       folders: [folder],
+      medias,
+      partGroups: groups,
+      selection: { 'BV1pBxjeGEPb#1': true },
       summary,
     };
     const back = reducer(state, { type: 'BACK_TO_INPUT' });
     expect(back.step).toBe('input');
     expect(back.mediaId).toBeNull();
     expect(back.folders).toEqual([]);
+    expect(back.medias).toEqual([]);
+    expect(back.partGroups).toEqual([]);
+    expect(back.selection).toEqual({});
     expect(back.summary).toBeNull();
     expect(back.session).toBeNull();
     expect(back.progress).toBeNull();
@@ -200,6 +306,6 @@ describe('reducer — statistics flow', () => {
     expect(reset.step).toBe('input');
     expect(reset.summary).toBeNull();
     expect(reset.mediaId).toBeNull();
-    expect(reset.allParts).toBe(false);
+    expect(reset.partGroups).toEqual([]);
   });
 });

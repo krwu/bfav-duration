@@ -29,24 +29,22 @@ function memoryStore(initial: Record<string, string> = {}): KeyValueStore & { da
 }
 
 describe('loadValues', () => {
-  it('reads and validates all three persisted values', () => {
+  it('reads and validates the persisted values', () => {
     const store = memoryStore({
       [KEYS.mid]: '100000001',
       [KEYS.mediaId]: '900000001',
-      [KEYS.allParts]: '1',
     });
-    expect(loadValues(store)).toEqual({ mid: '100000001', mediaId: '900000001', allParts: true });
+    expect(loadValues(store)).toEqual({ mid: '100000001', mediaId: '900000001' });
   });
 
-  it('reads allParts=0 as false', () => {
-    expect(loadValues(memoryStore({ [KEYS.allParts]: '0' }))).toEqual({ allParts: false });
+  it('ignores a legacy allParts entry — the option no longer exists', () => {
+    expect(loadValues(memoryStore({ 'favdur.allParts': '1' }))).toEqual({});
   });
 
   it('ignores invalid / non-numeric ids', () => {
     const store = memoryStore({
       [KEYS.mid]: 'abc',
       [KEYS.mediaId]: '0',
-      [KEYS.allParts]: 'maybe',
     });
     expect(loadValues(store)).toEqual({});
   });
@@ -85,20 +83,14 @@ describe('loadValues', () => {
 describe('saveValues', () => {
   it('writes only the provided values', () => {
     const store = memoryStore();
-    saveValues({ mid: '100000001', allParts: true }, store);
-    expect(store.data).toEqual({ [KEYS.mid]: '100000001', [KEYS.allParts]: '1' });
-  });
-
-  it('serializes allParts=false as "0"', () => {
-    const store = memoryStore();
-    saveValues({ allParts: false }, store);
-    expect(store.data[KEYS.allParts]).toBe('0');
+    saveValues({ mid: '100000001' }, store);
+    expect(store.data).toEqual({ [KEYS.mid]: '100000001' });
   });
 
   it('round-trips through loadValues', () => {
     const store = memoryStore();
-    saveValues({ mid: '42', mediaId: '900000001', allParts: true }, store);
-    expect(loadValues(store)).toEqual({ mid: '42', mediaId: '900000001', allParts: true });
+    saveValues({ mid: '42', mediaId: '900000001' }, store);
+    expect(loadValues(store)).toEqual({ mid: '42', mediaId: '900000001' });
   });
 
   it('ignores undefined values', () => {

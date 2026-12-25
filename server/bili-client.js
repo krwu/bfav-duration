@@ -395,24 +395,45 @@ export function createBiliClient(deps = {}) {
   }
 
   /**
-   * Supplement interface — first part (P1) duration for a multi-part video.
+   * Supplement interface — the full part list of a video.
+   *
+   * Every entry is normalized to `{index, title, duration}`; a part whose
+   * duration is missing / non-numeric / non-positive keeps `duration: null`
+   * so the browser can render it as "时长无效" instead of dropping the video.
+   *
    * @param {string} bvid
    * @param {string} cookie
-   * @returns {Promise<number>} seconds
+   * @returns {Promise<Array<{index: number, title: string, duration: number|null}>>}
    */
-  async function fetchFirstPartDuration(bvid, cookie) {
+  async function fetchPartList(bvid, cookie) {
     const url = biliUrl('/x/player/pagelist', { bvid }, false);
     const body = await requestJson(
       url,
       buildApiHeaders({ cookie, bvid, pagelist: true }),
       'pagelist',
     );
-    const first = Array.isArray(body.data) ? body.data[0] : null;
-    const duration = first?.duration;
-    if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) {
-      throw new BiliApiError('pagelist', 'invalid-pagelist', 'pagelist 缺少有效的第 1P 时长');
+    const data = body.data;
+    if (!Array.isArray(data) || data.length === 0) {
+      throw new BiliApiError('pagelist', 'invalid-pagelist', 'pagelist 未返回任何分P');
     }
-    return Math.floor(duration);
+    const parts = data.map((raw, position) => {
+      const rawIndex = raw?.page;
+      const index =
+        typeof rawIndex === 'number' && Number.isFinite(rawIndex) && rawIndex >= 1
+          ? Math.floor(rawIndex)
+          : position + 1;
+      const rawTitle = raw?.part;
+      const title =
+        typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : `P${index}`;
+      const rawDuration = raw?.duration;
+      const duration =
+        typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0
+          ? Math.floor(rawDuration)
+          : null;
+      return { index, title, duration };
+    });
+    parts.sort((a, b) => a.index - b.index);
+    return parts;
   }
 
   return {
@@ -421,6 +442,6 @@ export function createBiliClient(deps = {}) {
     fetchFolders,
     fetchMediaPage,
     fetchAllMediaPages,
-    fetchFirstPartDuration,
+    fetchPartList,
   };
 }
