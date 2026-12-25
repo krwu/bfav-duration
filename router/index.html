@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="Bilibili 收藏夹时长工具 - 正在为您载入" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Bilibili 收藏夹时长工具</title>
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M21 10l7 7M43 10l-7 7' stroke='%23FB7299' stroke-width='4.5' stroke-linecap='round'/%3E%3Crect x='10' y='17' width='44' height='35' rx='10' fill='%23FB7299'/%3E%3Crect x='15' y='22' width='34' height='25' rx='6' fill='%23ffffff'/%3E%3Crect x='22' y='29' width='5' height='9' rx='2.5' fill='%2318191C'/%3E%3Crect x='37' y='29' width='5' height='9' rx='2.5' fill='%2318191C'/%3E%3C/svg%3E"
+  />
+  <style>
+    :root {
+      --bg-base: #fafbfd;
+      --bg-surface: rgba(255, 255, 255, 0.82);
+      --border-subtle: rgba(24, 25, 28, 0.07);
+      --shadow-card:
+        0 1px 2px rgba(24, 25, 28, 0.03),
+        0 12px 32px -8px rgba(24, 25, 28, 0.07),
+        0 24px 64px -16px rgba(251, 114, 153, 0.08);
+      --text-primary: #18191c;
+      --text-secondary: #61666d;
+      --bili-pink: #fb7299;
+      --bili-pink-soft: rgba(251, 114, 153, 0.14);
+      --bili-blue: #00aeec;
+      --bili-blue-soft: rgba(0, 174, 236, 0.13);
+      --tv-screen: #ffffff;
+      --tv-eye: #2f3238;
+      --track-bg: rgba(24, 25, 28, 0.07);
+      --bar-muted: rgba(24, 25, 28, 0.12);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-base: #0d1017;
+        --bg-surface: rgba(22, 27, 36, 0.78);
+        --border-subtle: rgba(255, 255, 255, 0.08);
+        --shadow-card:
+          0 1px 2px rgba(0, 0, 0, 0.25),
+          0 16px 40px -10px rgba(0, 0, 0, 0.45),
+          0 24px 64px -16px rgba(0, 174, 236, 0.08);
+        --text-primary: #f1f2f5;
+        --text-secondary: #9499a0;
+        --bili-pink: #ff7fa3;
+        --bili-pink-soft: rgba(251, 114, 153, 0.16);
+        --bili-blue: #23b9f0;
+        --bili-blue-soft: rgba(0, 174, 236, 0.16);
+        --tv-screen: #1b212d;
+        --tv-eye: #eef1f6;
+        --track-bg: rgba(255, 255, 255, 0.09);
+        --bar-muted: rgba(255, 255, 255, 0.16);
+      }
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      height: 100%;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding:
+        max(1.25rem, env(safe-area-inset-top))
+        max(1.25rem, env(safe-area-inset-right))
+        max(1.25rem, env(safe-area-inset-bottom))
+        max(1.25rem, env(safe-area-inset-left));
+      font-family:
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Microsoft YaHei",
+        "Noto Sans SC",
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        Roboto,
+        sans-serif;
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      overflow-x: hidden;
+      position: relative;
+      isolation: isolate;
+    }
+
+    /* Soft ambient atmosphere */
+    .ambient-glow {
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      overflow: hidden;
+    }
+
+    .ambient-glow::before,
+    .ambient-glow::after {
+      content: "";
+      position: absolute;
+      border-radius: 9999px;
+      filter: blur(80px);
+      will-change: transform;
+    }
+
+    .ambient-glow::before {
+      width: clamp(240px, 42vw, 560px);
+      height: clamp(240px, 42vw, 560px);
+      top: -12%;
+      left: -8%;
+      background: var(--bili-pink-soft);
+      animation: drift-a 12s ease-in-out infinite alternate;
+    }
+
+    .ambient-glow::after {
+      width: clamp(240px, 42vw, 560px);
+      height: clamp(240px, 42vw, 560px);
+      bottom: -14%;
+      right: -8%;
+      background: var(--bili-blue-soft);
+      animation: drift-b 14s ease-in-out infinite alternate;
+    }
+
+    /* Main centered stage */
+    .loader-stage {
+      width: min(100%, 440px);
+      padding: clamp(2rem, 5vw, 3.25rem) clamp(1.5rem, 4.5vw, 2.75rem);
+      border-radius: clamp(20px, 3vw, 28px);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      box-shadow: var(--shadow-card);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      animation: stage-enter 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    /* Playful Bili-TV Mascot Emblem */
+    .tv-mascot {
+      width: clamp(68px, 12vw, 88px);
+      height: auto;
+      margin-bottom: clamp(1.15rem, 2.5vw, 1.65rem);
+      cursor: pointer;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      animation: tv-float 3.2s ease-in-out infinite;
+      transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    .tv-mascot:hover {
+      transform: translateY(-3px) scale(1.06);
+    }
+
+    .tv-mascot:active {
+      transform: scale(0.95);
+    }
+
+    .tv-antenna-left {
+      transform-box: view-box;
+      transform-origin: 34px 25px;
+      animation: antenna-wiggle-l 2.8s ease-in-out infinite;
+    }
+
+    .tv-antenna-right {
+      transform-box: view-box;
+      transform-origin: 54px 25px;
+      animation: antenna-wiggle-r 2.8s ease-in-out infinite;
+    }
+
+    .tv-eyes-group {
+      animation: eyes-glance 4.5s ease-in-out infinite;
+    }
+
+    .tv-eye {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: eye-blink 3.6s ease-in-out infinite;
+    }
+
+    .tv-mascot:hover .tv-eye-right {
+      transform: scaleY(0.18);
+    }
+
+    /* Typography */
+    .main-title {
+      font-size: clamp(1.375rem, 1.05rem + 1.4vw, 1.875rem);
+      font-weight: 700;
+      line-height: 1.3;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      text-wrap: balance;
+    }
+
+    .sub-title {
+      margin-top: clamp(0.5rem, 1.2vw, 0.75rem);
+      font-size: clamp(0.9375rem, 0.86rem + 0.35vw, 1.0625rem);
+      font-weight: 400;
+      line-height: 1.6;
+      letter-spacing: 0.01em;
+      color: var(--text-secondary);
+      text-wrap: balance;
+    }
+
+    /* Playlist-duration inspired loading animation */
+    .loader-visual {
+      width: min(100%, 240px);
+      margin-top: clamp(1.5rem, 3.5vw, 2.1rem);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.875rem;
+    }
+
+    /* Animated video-duration equalizer bars */
+    .duration-bars {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 6px;
+      height: 22px;
+    }
+
+    .duration-bar {
+      width: 5px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--bili-pink);
+      transform-origin: bottom center;
+      transform: scaleY(0.32);
+      animation: bar-bounce 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+      will-change: transform, opacity;
+    }
+
+    .duration-bar:nth-child(1) {
+      animation-delay: 0s;
+      background: var(--bili-pink);
+    }
+    .duration-bar:nth-child(2) {
+      animation-delay: 0.14s;
+      background: #e984b4;
+    }
+    .duration-bar:nth-child(3) {
+      animation-delay: 0.28s;
+      background: #7d9cd6;
+    }
+    .duration-bar:nth-child(4) {
+      animation-delay: 0.42s;
+      background: #2ea7e5;
+    }
+    .duration-bar:nth-child(5) {
+      animation-delay: 0.56s;
+      background: var(--bili-blue);
+    }
+
+    /* Gliding video timeline progress track */
+    .timeline-track {
+      position: relative;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      overflow: hidden;
+    }
+
+    .timeline-beam {
+      position: absolute;
+      top: 0;
+      left: 0;
+      height: 100%;
+      width: 42%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--bili-pink), var(--bili-blue));
+      box-shadow: 0 0 12px rgba(0, 174, 236, 0.35);
+      animation: timeline-glide 1.55s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+      will-change: transform;
+    }
+
+    /* Keyframes */
+    @keyframes stage-enter {
+      from {
+        opacity: 0;
+        transform: translateY(10px) scale(0.985);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+
+    @keyframes drift-a {
+      from {
+        transform: translate3d(0, 0, 0) scale(1);
+      }
+      to {
+        transform: translate3d(36px, 28px, 0) scale(1.08);
+      }
+    }
+
+    @keyframes drift-b {
+      from {
+        transform: translate3d(0, 0, 0) scale(1);
+      }
+      to {
+        transform: translate3d(-36px, -24px, 0) scale(1.08);
+      }
+    }
+
+    @keyframes tv-float {
+      0%, 100% {
+        transform: translateY(0);
+      }
+      50% {
+        transform: translateY(-5px);
+      }
+    }
+
+    @keyframes antenna-wiggle-l {
+      0%, 100% {
+        transform: rotate(0deg);
+      }
+      25% {
+        transform: rotate(-6deg);
+      }
+      75% {
+        transform: rotate(4deg);
+      }
+    }
+
+    @keyframes antenna-wiggle-r {
+      0%, 100% {
+        transform: rotate(0deg);
+      }
+      25% {
+        transform: rotate(6deg);
+      }
+      75% {
+        transform: rotate(-4deg);
+      }
+    }
+
+    @keyframes eyes-glance {
+      0%, 36%, 100% {
+        transform: translateX(0);
+      }
+      42%, 56% {
+        transform: translateX(2.5px);
+      }
+      64%, 78% {
+        transform: translateX(-2.5px);
+      }
+      84% {
+        transform: translateX(0);
+      }
+    }
+
+    @keyframes eye-blink {
+      0%, 44%, 50%, 92%, 98%, 100% {
+        transform: scaleY(1);
+      }
+      47%, 95% {
+        transform: scaleY(0.12);
+      }
+    }
+
+    @keyframes bar-bounce {
+      0%, 100% {
+        transform: scaleY(0.3);
+        opacity: 0.65;
+      }
+      45% {
+        transform: scaleY(1);
+        opacity: 1;
+      }
+    }
+
+    @keyframes timeline-glide {
+      0% {
+        transform: translateX(-110%);
+      }
+      100% {
+        transform: translateX(255%);
+      }
+    }
+
+    /* Ultra-compact & landscape mobile screens */
+    @media (max-height: 460px) {
+      .loader-stage {
+        padding: 1.25rem 1.5rem;
+      }
+      .tv-mascot {
+        width: 54px;
+        margin-bottom: 0.75rem;
+      }
+      .loader-visual {
+        margin-top: 1rem;
+        gap: 0.6rem;
+      }
+    }
+
+    /* Large / 4K displays */
+    @media (min-width: 1920px) {
+      .loader-stage {
+        width: 500px;
+        padding: 3.5rem 3rem;
+      }
+      .tv-mascot {
+        width: 96px;
+      }
+    }
+
+    /* Keep loading feedback alive while calming ambient background motion */
+    @media (prefers-reduced-motion: reduce) {
+      .ambient-glow::before,
+      .ambient-glow::after,
+      .loader-stage {
+        animation: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <main class="loader-stage" role="status" aria-live="polite">
+    <svg
+      class="tv-mascot"
+      viewBox="0 0 88 76"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <!-- Antennas -->
+      <path
+        class="tv-antenna-left"
+        d="M27 10L36 22"
+        stroke="var(--bili-pink)"
+        stroke-width="4.5"
+        stroke-linecap="round"
+      />
+      <path
+        class="tv-antenna-right"
+        d="M61 10L52 22"
+        stroke="var(--bili-blue)"
+        stroke-width="4.5"
+        stroke-linecap="round"
+      />
+      <!-- TV Frame -->
+      <rect
+        x="10"
+        y="20"
+        width="68"
+        height="48"
+        rx="14"
+        fill="var(--bili-pink)"
+      />
+      <!-- Screen -->
+      <rect
+        x="16.5"
+        y="26.5"
+        width="55"
+        height="35"
+        rx="9"
+        fill="var(--tv-screen)"
+      />
+      <!-- Eyes -->
+      <g class="tv-eyes-group">
+        <rect
+          class="tv-eye tv-eye-left"
+          x="29"
+          y="37"
+          width="6"
+          height="11"
+          rx="3"
+          fill="var(--tv-eye)"
+        />
+        <rect
+          class="tv-eye tv-eye-right"
+          x="53"
+          y="37"
+          width="6"
+          height="11"
+          rx="3"
+          fill="var(--tv-eye)"
+        />
+      </g>
+      <!-- Subtle playful mouth -->
+      <path
+        d="M40 50.5C41.5 52.5 46.5 52.5 48 50.5"
+        stroke="var(--bili-pink)"
+        stroke-width="2.5"
+        stroke-linecap="round"
+      />
+    </svg>
+
+    <h1 class="main-title">Bilibili 收藏夹时长工具</h1>
+    <p class="sub-title">正在为您载入，请稍等</p>
+
+    <div class="loader-visual" aria-hidden="true">
+      <div class="duration-bars">
+        <span class="duration-bar"></span>
+        <span class="duration-bar"></span>
+        <span class="duration-bar"></span>
+        <span class="duration-bar"></span>
+        <span class="duration-bar"></span>
+      </div>
+      <div class="timeline-track">
+        <div class="timeline-beam"></div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    (() => {
+      const NODES = [
+        {
+          api: "https://bfav2.xxmfans.cn/api/speed",
+          target: "https://bfav2.xxmfans.cn/",
+        },
+        {
+          api: "https://bfav3.xxmfans.cn/api/speed",
+          target: "https://bfav3.xxmfans.cn/",
+        },
+      ];
+
+      const REQUEST_TIMEOUT_MS = 8000;
+      const RETRY_DELAY_MS = 1200;
+
+      // Support silent preview inspection (?preview=1) without altering visible UI
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("preview") === "1") {
+        return;
+      }
+
+      let redirected = false;
+
+      function abortAll(controllers, exceptIndex = -1) {
+        controllers.forEach((ctrl, idx) => {
+          if (idx !== exceptIndex && !ctrl.signal.aborted) {
+            ctrl.abort();
+          }
+        });
+      }
+
+      async function probeNode(node, index, controllers) {
+        const controller = controllers[index];
+        const timeoutId = window.setTimeout(() => {
+          if (!controller.signal.aborted) {
+            controller.abort();
+          }
+        }, REQUEST_TIMEOUT_MS);
+
+        try {
+          const url = `${node.api}?t=${Date.now()}_${index}`;
+          const response = await fetch(url, {
+            method: "GET",
+            mode: "cors",
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+          }
+
+          await response.text();
+          return { index, target: node.target };
+        } finally {
+          window.clearTimeout(timeoutId);
+        }
+      }
+
+      function raceNodes() {
+        if (redirected) return;
+
+        const controllers = NODES.map(() => new AbortController());
+        let failedCount = 0;
+
+        NODES.forEach((node, index) => {
+          probeNode(node, index, controllers)
+            .then((winner) => {
+              if (redirected) return;
+              redirected = true;
+              abortAll(controllers, winner.index);
+              window.location.replace(winner.target);
+            })
+            .catch(() => {
+              failedCount += 1;
+              if (failedCount === NODES.length && !redirected) {
+                window.setTimeout(raceNodes, RETRY_DELAY_MS);
+              }
+            });
+        });
+      }
+
+      raceNodes();
+    })();
+  </script>
+</body>
+</html>
